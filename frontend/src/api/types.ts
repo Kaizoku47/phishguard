@@ -1,0 +1,129 @@
+/** Frontend types mirroring the authoritative backend Pydantic response models. */
+
+export interface Signal {
+  id: string;
+  severity: string;
+  contribution: number;
+  reason: string;
+  evaluated: boolean;
+}
+
+export interface MissingEvidence {
+  target: string;
+  reason: string;
+  /** Plain-language category and explanation supplied by the backend. */
+  reason_label?: string | null;
+  reason_text?: string | null;
+}
+
+export interface ReputationEntry {
+  provider?: string | null;
+  reputation?: number | null;
+  pulse_count?: number | null;
+  validation?: string[] | null;
+  false_positive?: boolean | null;
+}
+
+export interface RegistrationEntry {
+  provider?: string | null;
+  registered_at?: string | null;
+  age_days?: number | null;
+  registrar?: string | null;
+}
+
+export interface Intelligence {
+  domains: Record<string, ReputationEntry>;
+  hashes: Record<string, ReputationEntry>;
+  urls?: Record<string, ReputationEntry>;
+  registrations?: Record<string, RegistrationEntry>;
+  missing: MissingEvidence[];
+}
+
+export interface Report {
+  email_id: string;
+  score: number;
+  risk_band: string;
+  signals: Signal[];
+  missing_evidence: MissingEvidence[];
+  intelligence: Intelligence;
+  narrative: string | null;
+  narrative_status: string;
+  narrative_reason: string | null;
+  narrative_reason_text?: string | null;
+  engine_version: string;
+  created_at: string;
+}
+
+export interface AttachmentItem {
+  part_index: number;
+  category: string;
+  filename?: string | null;
+  declared_content_type?: string | null;
+  detected_content_type?: string | null;
+  content_disposition?: string | null;
+  content_transfer_encoding?: string | null;
+  size_bytes?: number | null;
+  sha256?: string | null;
+  decode_ok: boolean;
+}
+
+export interface AttachmentList {
+  items: AttachmentItem[];
+}
+
+export interface LinkItem {
+  url?: string | null;
+  host?: string | null;
+  [key: string]: unknown;
+}
+
+export interface ParsedMetadata {
+  subject?: string | null;
+  from_address?: string | null;
+  from_display_name?: string | null;
+  to_addresses?: string[] | null;
+  cc_addresses?: string[] | null;
+  reply_to_addresses?: string[] | null;
+  date_header?: string | null;
+  date_parsed?: string | null;
+  message_id?: string | null;
+  headers?: Record<string, string[]> | null;
+  body_charset?: string | null;
+  links?: LinkItem[] | null;
+  multipart?: boolean;
+  part_count?: number;
+  max_depth?: number;
+  defect_count?: number;
+  defect_types?: string[] | null;
+  parser_version?: string | null;
+}
+
+export interface EmailStatus {
+  id: string;
+  status: string;
+  size_bytes: number;
+  sha256: string;
+  received_at: string | null;
+  parser_version?: string | null;
+  defect_count?: number | null;
+  limit_exceeded?: string | null;
+  failure_reason?: string | null;
+  deleted_at?: string | null;
+}
+
+export interface IntegrityStatus {
+  evidence_present: boolean;
+  verified: boolean | null;
+}
+
+export interface PdfDownload {
+  blob: Blob;
+  filename: string;
+}
+
+export interface InvestigationBundle {
+  report: Report;
+  attachments: AttachmentList;
+  metadata: ParsedMetadata;
+  warnings: string[];
+}
