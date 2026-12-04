@@ -20,6 +20,7 @@ dependencies = [
     "pydantic>=2.9,<3",
     "pydantic-settings>=2.6,<3",
     "sqlalchemy[asyncio]>=2.0.36,<2.2",
+    "reportlab>=4,<5",
 ]
 
 [project.optional-dependencies]
@@ -54,10 +55,9 @@ markers = [
     "integration: requires a real external service",
 ]
 asyncio_mode = "auto"
-# The app requires a signing secret. Tests supply a throwaway value here so the
-# suite is self-contained and never depends on a developer's shell environment.
+# Tests supply a throwaway environment so the suite is self-contained and never
+# depends on a developer's shell environment.
 env = [
-    "PHISHGUARD_SECRET_KEY=test-only-secret-not-a-real-credential",
     "PHISHGUARD_ENVIRONMENT=test",
 ]
 # POSTGRES_PASSWORD is deliberately NOT injected here: integration tests read
