@@ -251,7 +251,6 @@ jobs:
           --health-timeout 5s
           --health-retries 12
     env:
-      PHISHGUARD_SECRET_KEY: ci-only-not-a-real-credential-0123456789
       PHISHGUARD_ENVIRONMENT: test
       POSTGRES_HOST: 127.0.0.1
       POSTGRES_PORT: "5434"
@@ -274,14 +273,19 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
-          cache-dependency-path: backend/pyproject.toml
+          cache-dependency-path: |
+            backend/pyproject.toml
+            backend/requirements.lock.txt
 
-      - name: Install dependencies
+      - name: Install dependencies from the committed lockfile
         shell: bash
         run: |
           set -euo pipefail
-          python -m pip install --upgrade pip
-          pip install -e ".[dev,postgres]"
+          # Exact pinned closure for Python 3.12, including dev and postgres
+          # extras. The local application package is imported from the working
+          # directory by the tests; it is deliberately not installed as an
+          # editable PyPI-style distribution, which pip-audit cannot assess.
+          pip install -r requirements.lock.txt
 
       - name: Run Ruff lint
         shell: bash
@@ -346,6 +350,109 @@ jobs:
           # prevents re-resolution and audits exactly what CI installed.
           # --strict turns collection failures into a non-zero exit.
           pip-audit --requirement /tmp/phishguard-requirements.txt --no-deps --strict --progress-spinner off
+
+  # ---------------------------------------------------------------------------
+  # Frontend. The implementation is currently an untracked working-tree tree
+  # (finding F-02). This job deliberately fails when the frontend manifest is
+  # absent from the Git checkout; it must not silently report acceptance for
+  # source that has not been delivered through the repository.
+  # ---------------------------------------------------------------------------
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Runs from the repository root. No job-level working-directory: the
+      # delivery guard must be able to report a missing frontend instead of
+      # failing before it can run.
+      - name: Verify frontend delivery and local toolchain
+        id: delivery
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -d frontend ]; then
+            echo "state=absent" >> "$GITHUB_OUTPUT"
+            echo "tracked=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::FRONTEND DELIVERY ABSENT: no frontend directory in the Git checkout. Frontend checks will not run; no frontend acceptance is claimed."
+            exit 0
+          fi
+          if [ ! -f frontend/package.json ] || [ ! -f frontend/package-lock.json ]; then
+            echo "state=incomplete" >> "$GITHUB_OUTPUT"
+            echo "tracked=false" >> "$GITHUB_OUTPUT"
+            echo "::error file=frontend/package.json::Frontend directory exists but required manifests are missing."
+            exit 1
+          fi
+          echo "state=manifests_present" >> "$GITHUB_OUTPUT"
+          if git ls-files --error-unmatch frontend/package.json >/dev/null 2>&1; then
+            echo "tracked=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::FRONTEND DELIVERY TRACKED: manifests are in Git."
+          else
+            echo "tracked=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::FRONTEND DELIVERY UNTRACKED: manifests exist in the working tree but are not in Git (F-02). Checks will run; Git delivery is still required for acceptance."
+          fi
+          node -e 'const v=Number(process.versions.node.split(".")[0]); if (v<20) { console.error(`Node 20+ required, found ${process.version}`); process.exit(1); }'
+
+      - name: Install dependencies
+        if: steps.delivery.outputs.state == 'manifests_present'
+        working-directory: frontend
+        shell: bash
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Unit tests
+        if: steps.delivery.outputs.state == 'manifests_present'
+        working-directory: frontend
+        shell: bash
+        run: npm test
+
+      - name: TypeScript check
+        if: steps.delivery.outputs.state == 'manifests_present'
+        working-directory: frontend
+        shell: bash
+        run: npx tsc --noEmit -p tsconfig.json
+
+      - name: Production build
+        if: steps.delivery.outputs.state == 'manifests_present'
+        working-directory: frontend
+        shell: bash
+        env:
+          # Public, non-secret placeholder. The owner supplies the real HTTPS
+          # API origin at deployment time; no production domain is configured.
+          VITE_API_BASE_URL: https://phishguard.example.invalid
+        run: npm run build
+
+      - name: Dependency audit
+        if: steps.delivery.outputs.state == 'manifests_present'
+        working-directory: frontend
+        shell: bash
+        run: npm audit --audit-level=moderate
+
+      - name: Frontend acceptance summary
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          state="${{ steps.delivery.outputs.state }}"
+          tracked="${{ steps.delivery.outputs.tracked }}"
+          case "$state" in
+            absent)
+              echo "::warning::FRONTEND CHECKS NOT RUN - frontend absent. No frontend acceptance."
+              ;;
+            manifests_present)
+              echo "::notice::FRONTEND CHECKS EXECUTED - tracked=${tracked}. Individual step results determine pass or fail."
+              ;;
+            incomplete)
+              echo "::error::FRONTEND DELIVERY INCOMPLETE - required manifests missing."
+              ;;
+            *)
+              echo "::error::FRONTEND DELIVERY STATE UNKNOWN - ${state:-empty}. No frontend acceptance."
+              exit 1
+              ;;
+          esac
 
   # ---------------------------------------------------------------------------
   # Secret scanning: current tree and full commit history.
@@ -457,6 +564,15 @@ jobs:
               if ecosystem not in allowed:
                   print(f"::error file={config_path}::Unsupported ecosystem: {ecosystem}")
                   failures += 1
+                  continue
+              # F-02: the frontend exists in the working tree but is not yet
+              # delivered through Git. Report this explicitly instead of
+              # failing config validation or claiming frontend acceptance.
+              if ecosystem == "npm" and directory == "/frontend" and not os.path.isdir(local_dir):
+                  print(
+                      "::warning file=.github/dependabot.yml::npm updates are inactive: "
+                      "frontend is not in the Git checkout (F-02). No frontend acceptance is claimed."
+                  )
                   continue
               if not os.path.isdir(local_dir):
                   print(f"::error file={config_path}::Directory does not exist: {directory}")

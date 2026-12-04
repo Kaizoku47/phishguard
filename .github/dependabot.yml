@@ -1,10 +1,11 @@
 # Dependabot configuration.
 #
-# Only ecosystems with a committed manifest are listed. GitHub Actions
-# references live in .github/workflows/ci.yml, and the backend manifest lives in
-# backend/pyproject.toml. Frontend (npm) and Docker entries are added when their
-# manifests exist. The `dependabot-config` CI job fails if an entry has no
-# matching manifest, so this file cannot drift ahead of reality.
+# Ecosystems with a matching manifest are listed. GitHub Actions references live
+# in .github/workflows/ci.yml; the backend manifest is backend/pyproject.toml;
+# the npm manifest is frontend/package-lock.json; the Docker manifest is the
+# committed docker-compose.yml. The `dependabot-config` CI job validates every
+# entry against the checkout. The npm entry reports a warning until the frontend
+# is delivered through Git (finding F-02) rather than asserting false acceptance.
 #
 # Actions are pinned to commit SHAs with a version comment on the same line, so
 # Dependabot updates both the SHA and the comment together.
@@ -36,10 +37,20 @@ updates:
     commit-message:
       prefix: "deps"
 
-  # --- Enabled when their manifests exist ------------------------------------
-  # - package-ecosystem: npm
-  #   directory: /frontend
-  #   schedule: { interval: weekly }
-  # - package-ecosystem: docker
-  #   directory: /
-  #   schedule: { interval: weekly }
+  - package-ecosystem: npm
+    directory: /frontend
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps"
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps"

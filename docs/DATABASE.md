@@ -3,9 +3,12 @@
 PostgreSQL 16 running in Docker, with SQLAlchemy 2.0 async access and Alembic
 migrations. This document covers setup, operation and troubleshooting.
 
-> **Status: infrastructure only.** The schema is intentionally empty. Email
-> analysis, phishing evidence, threat intelligence, risk scoring, investigation
-> and AI agent tables belong to later milestones.
+> **Status: five-table schema implemented through Milestone 2.3.9.** The
+> authoritative schema is defined by
+> `PHISHGUARD-Milestone-2.3-Architecture-Design-Revision-5.2.2.md` §6 and the
+> Alembic chain in `backend/alembic/versions/`. There is no Redis, Celery or
+> additional database. Tables: `email_evidence`, `parsed_emails`,
+> `email_attachments`, `audit_events`, `analysis_results`.
 
 ## Why a dedicated Docker service
 
@@ -56,7 +59,6 @@ chmod 600 .env
 # 2. Replace the placeholders with generated values.
 #    The password is never echoed to the terminal.
 openssl rand -hex 24      # -> POSTGRES_PASSWORD
-openssl rand -hex 32      # -> PHISHGUARD_SECRET_KEY
 ```
 
 `.env` must contain matching passwords in every URL:
@@ -204,8 +206,10 @@ changes is always an explicit operator action.
 ### The baseline revision
 
 `0001_baseline` is deliberately empty. It establishes the revision ledger with
-no domain tables, so the first real table arrives as a reviewable diff rather
-than folded into a baseline.
+no domain tables. `0002_email_ingestion` creates all five implemented tables,
+their constraints, indexes and foreign keys. `alembic upgrade head` and
+`alembic check` are part of the integration workflow; `alembic check` reported
+no drift in the latest verification.
 
 ## Testing
 

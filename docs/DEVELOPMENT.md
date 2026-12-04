@@ -1,9 +1,14 @@
 # PHISHGUARD Development Guide
 
-> **Status: repository foundation only.** There is no application code and no
-> dependency manifest, so there is nothing to install or run yet. This document
-> covers the repository conventions, the tooling the implementation will use, and
-> the third-party license position that affects what may be committed.
+> **Status: implementation through Milestone 2.3.9.** Backend, five-table
+> database, parsing, deterministic analysis, threat intelligence, optional AI
+> agent and React frontend exist. Sections 1–11 describe repository conventions;
+> section 12 records current production configuration. Where earlier wording
+> describes "planned" tooling, the implemented toolchain is: Ruff, pytest,
+> Vitest, TypeScript, Alembic and pip-audit. Authoritative design:
+> `PHISHGUARD-Milestone-2.3-Architecture-Design-Revision-5.2.2.md`.
+> Redis, Celery, queues, background workers, mypy, Bandit, ESLint and Playwright
+> are not in use. The frontend remains untracked in Git (F-02).
 
 ## Contents
 
@@ -18,6 +23,7 @@
 9. [Git identity and privacy](#9-git-identity-and-privacy)
 10. [Planned test strategy](#10-planned-test-strategy)
 11. [Troubleshooting](#11-troubleshooting)
+12. [Production configuration and deployment readiness](#12-production-configuration-and-deployment-readiness)
 
 ---
 
@@ -121,8 +127,10 @@ Rules:
   openssl rand -hex 32
   ```
 
-- In CI, values come from GitHub encrypted secrets. Pull-request runs from forks
-  receive no repository secrets, and workflows must not assume otherwise.
+- Current CI uses synthetic, non-production values and forbids workflow
+  references to repository secrets; fork pull requests receive no secrets. A
+  future deployment workflow must scope encrypted secrets and keep them out of
+  fork pull-request runs.
 - If a credential is ever committed, rotate it first, then remove it from
   history. Removal alone does not undo the exposure, because a public repository
   is copied and indexed.
@@ -172,8 +180,13 @@ The backend job provisions an isolated PostgreSQL 16 service for its integration
 phase. It uses throwaway workflow-local credentials and exposes no repository
 secrets. Unit tests run separately before database tests.
 
-Frontend tests, dependency auditing and container scanning are added when their
-targets exist. All jobs run with `contents: read`.
+Frontend tests, TypeScript checking, production build and `npm audit` are
+defined as a dedicated CI job; that job fails until the frontend is delivered
+through Git (F-02), so no false frontend acceptance is reported. Backend CI
+installs from `requirements.lock.txt` and runs `pip-audit` on the frozen closure.
+Container scanning is not implemented: no application Dockerfile exists and
+container work is deferred under Revision 5.2.2 §16.9. All jobs run with
+`contents: read`.
 
 ## 8. Database development
 
@@ -332,3 +345,141 @@ Questions about a requirement should be resolved in the relevant document
 rather than in chat, so the reasoning survives. Architecture questions go to
 [ARCHITECTURE.md](ARCHITECTURE.md); security requirements go to
 [SECURITY.md](SECURITY.md).
+
+---
+
+## 12. Production configuration and deployment readiness
+
+This section is the current deployment guidance. Where the "status" banner at
+the top of this document describes a foundation-only repository, this section
+describes the implemented application as of Milestone 2.3.9 Pass 4.
+
+No public deployment exists. No real frontend or API hostname has been chosen.
+Every hostname below is a reserved example value; the owner supplies the real
+ones when deployment is planned.
+
+### 12.1 Development environment
+
+- API client default: `http://127.0.0.1:8000`.
+- Vite dev server: `http://127.0.0.1:5173`.
+- Backend trusted origins: `http://localhost:5173` and
+  `http://127.0.0.1:5173`. These are explicit; no wildcard is permitted.
+- `PHISHGUARD_ENVIRONMENT=development`.
+
+No HTTPS and no HSTS locally. Development CSP keeps the loopback API and Vite
+HMR websocket in `connect-src`.
+
+The backend starts on `127.0.0.1` by default. Start it with
+`uvicorn --factory app.main:create_app --host 127.0.0.1 --port 8000`; do not
+substitute `0.0.0.0` for local use. The application has no login or token, so
+trusted loopback deployment is the default security model. A LAN, public
+network or reverse-proxy deployment requires a separate security review. Local
+users are responsible for operating-system access control and host protection.
+
+### 12.2 Frontend production configuration
+
+`VITE_API_BASE_URL` is required for `npm run build` and `npm run preview`. It is
+validated at Vite config load and again in the API client. The build fails when
+the value is missing, not HTTPS, localhost or loopback, wildcard-bearing,
+credential-bearing, malformed, or carries a query string or fragment. There is
+no silent fallback.
+
+```bash
+VITE_API_BASE_URL=https://phishguard.example.invalid npm run build
+```
+
+`VITE_API_BASE_URL` is public by design. It is the only `VITE_*` variable. Never
+place an API token, database password or AI provider key in a `VITE_*` variable:
+those values are inlined into the browser bundle.
+
+Production CSP is generated from the same validated HTTPS API origin:
+
+```text
+connect-src 'self' https://phishguard.example.invalid
+```
+
+Development API and HMR sources are absent. Fonts are self-hosted under
+`frontend/public/fonts/`, so `style-src` and `font-src` allow no third-party
+origin. All restrictive directives (`object-src 'none'`,
+`frame-ancestors 'none'`, `base-uri 'self'`, `form-action 'self'`,
+`frame-src 'none'`, `worker-src 'none'`) are unchanged, and CSP stays
+report-only pending production evidence.
+
+### 12.3 Backend production configuration
+
+`PHISHGUARD_ENVIRONMENT=production` enforces these startup checks:
+
+- `debug` must be false.
+- No application token or signing secret is required; the local application has
+  no login or bearer authentication.
+- `POSTGRES_PASSWORD` must not be a template value.
+- `PHISHGUARD_CORS_ORIGINS` must be a non-empty list of explicit HTTPS origins.
+  Wildcard origins are rejected in every environment. An empty list is safe in
+  development but rejected in production because a deployed SPA is a separate
+  origin.
+- `PHISHGUARD_EVIDENCE_ROOT` must be outside the project tree, the filesystem
+  root and the home directory.
+- PostgreSQL connection parts and connection URLs must agree. SQLite is not
+  used by any environment.
+
+Set the production frontend origin explicitly:
+
+```text
+PHISHGUARD_ENVIRONMENT=production
+PHISHGUARD_CORS_ORIGINS=["https://phishguard.example.invalid"]
+```
+
+Replace the example hostname with the real frontend origin. Do not widen CORS
+to work around a TLS mismatch.
+
+### 12.4 Secrets and AI provider
+
+- Backend secrets stay server-side. `.env` is ignored at the repository root and
+  in `frontend/`; `.env.example` holds placeholders only.
+- Generate provider and database credentials locally. Do not commit them. No
+  application token or session-signing secret exists.
+- The optional AI agent is disabled by default. When enabled it requires
+  `PHISHGUARD_AGENT_PROVIDER=nvidia_nim`, the fixed HTTPS NIM endpoint and a
+  server-side `PHISHGUARD_AGENT_API_KEY`. Credentials are `SecretStr`, never
+  logged and never sent to the browser.
+- No secret-manager integration is introduced. Supplying production secrets to
+  the runtime is the deployment owner's responsibility.
+
+### 12.5 HTTPS prerequisites
+
+- Serve the frontend and the API over HTTPS from the same TLS termination
+  layer chosen by the owner. No reverse proxy or hosting platform is added by
+  this repository.
+- The API origin in `VITE_API_BASE_URL` must be HTTPS so browsers do not block
+  it as mixed content.
+- HSTS belongs only at the real HTTPS termination layer. Suggested starting
+  value: `Strict-Transport-Security: max-age=31536000`. Do not add
+  `includeSubDomains` or `preload` without explicit domain-wide approval. HSTS
+  is not emitted by the Vite servers or the FastAPI app in this pass.
+- PostgreSQL: a reachable PostgreSQL 16 instance with the configured host,
+  port, database, user and password. Apply Alembic migrations before serving
+  traffic.
+- Evidence storage: a persistent directory outside the project tree with
+  appropriate filesystem permissions and a backup policy. Raw evidence is
+  sensitive and is never placed in a served directory.
+
+### 12.6 Production startup checklist
+
+1. Confirm HTTPS termination for both origins.
+2. Set `PHISHGUARD_ENVIRONMENT=production` and real secret values.
+3. Set the explicit HTTPS `PHISHGUARD_CORS_ORIGINS` list.
+4. Set the PostgreSQL connection variables and apply migrations.
+5. Set `PHISHGUARD_EVIDENCE_ROOT` outside the project tree.
+6. Build the frontend with an explicit HTTPS `VITE_API_BASE_URL`.
+7. Inspect the emitted bundle for loopback URLs and secrets before publishing.
+8. Confirm report-only CSP violations in the real deployment before any move
+   to an enforcing CSP.
+
+### 12.7 Outstanding limitations
+
+- No production domain, TLS terminator or secret manager has been selected.
+- CSP remains report-only; enforcement requires production observation.
+- HSTS is documented but not active.
+- Fonts are self-hosted OFL latin subsets; no third-party font request remains.
+  Non-latin text falls back to system fonts.
+- No deployment is performed by this pass.

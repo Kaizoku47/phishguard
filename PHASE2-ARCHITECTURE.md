@@ -1,5 +1,15 @@
 # PHISHGUARD Phase 2 — Inspection Report and Proposed Architecture
 
+> **Historical document — do not use as current requirements.** This file is a
+> read-only snapshot of an early planning phase. Its statements about an empty
+> repository, Redis, Celery, a worker process and planned SPF/DKIM/DMARC header
+> results were true of the proposal at that time but are no longer accurate.
+> Current authoritative design:
+> `PHISHGUARD-Milestone-2.3-Architecture-Design-Revision-5.2.2.md` (one process,
+> one worker, no Redis/Celery, five tables, sender-controlled authentication
+> headers are untrusted evidence). This historical record is preserved rather
+> than rewritten. A dated clarification was added on 2026-11-24.
+
 **No files created, modified, deleted, installed or moved. No secrets read. Read-only inspection.**
 
 ---
