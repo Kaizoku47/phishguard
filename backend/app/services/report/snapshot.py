@@ -1,0 +1,333 @@
+"""Build one UUID-bound, read-only report snapshot for PDF export.
+
+Every value comes from persisted records addressed by the requested email UUID.
+The snapshot is an immutable Pydantic model; the PDF renderer receives no
+request parameters, filesystem paths or client-supplied report content.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.core.config import Settings
+from app.core.exceptions import AnalysisNotPerformedError, EvidenceStorageError, NotFoundError
+from app.models import AnalysisResult, EmailAttachment, EmailEvidence, ParsedEmail
+from app.models.email_evidence import STATUS_DELETED
+from app.services.analysis.signals import missing_evidence as build_missing_evidence
+from app.services.evidence.store import EvidenceError, EvidenceNotFoundError, EvidenceStore
+
+SessionFactory = async_sessionmaker[AsyncSession]
+
+
+class ExportSignal(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    severity: str
+    contribution: int
+    reason: str
+    evaluated: bool
+
+
+class ExportMissingEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target: str
+    reason: str
+
+
+class ExportReputation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str | None = None
+    reputation: int | float | None = None
+    pulse_count: int | None = None
+
+
+class ExportIntelligence(BaseModel):
+    domains: dict[str, ExportReputation] = Field(default_factory=dict)
+    hashes: dict[str, ExportReputation] = Field(default_factory=dict)
+    missing: list[ExportMissingEvidence] = Field(default_factory=list)
+
+
+class ExportEvidence(BaseModel):
+    email_id: str
+    status: str
+    sha256: str | None = None
+    size_bytes: int
+    received_at: str | None = None
+    parser_version: str | None = None
+    defect_count: int | None = None
+    failure_reason: str | None = None
+
+
+class ExportIntegrity(BaseModel):
+    evidence_present: bool
+    verified: bool | None = None
+    verification_timestamp: str | None = None
+
+
+class ExportMetadata(BaseModel):
+    subject: str | None = None
+    from_address: str | None = None
+    from_display_name: str | None = None
+    to_addresses: list[str] = Field(default_factory=list)
+    cc_addresses: list[str] = Field(default_factory=list)
+    reply_to_addresses: list[str] = Field(default_factory=list)
+    date_header: str | None = None
+    date_parsed: str | None = None
+    message_id: str | None = None
+    headers: dict[str, list[str]] = Field(default_factory=dict)
+    body_charset: str | None = None
+    links: list[dict[str, Any]] = Field(default_factory=list)
+    multipart: bool | None = None
+    part_count: int | None = None
+    max_depth: int | None = None
+    defect_count: int | None = None
+    defect_types: list[str] = Field(default_factory=list)
+    parser_version: str | None = None
+
+
+class ExportAttachment(BaseModel):
+    part_index: int
+    category: str
+    filename: str | None = None
+    declared_content_type: str | None = None
+    detected_content_type: str | None = None
+    content_disposition: str | None = None
+    content_transfer_encoding: str | None = None
+    size_bytes: int | None = None
+    sha256: str | None = None
+    decode_ok: bool
+
+
+class ExportAnalysis(BaseModel):
+    score: int
+    risk_band: str
+    signals: list[ExportSignal] = Field(default_factory=list)
+    missing_evidence: list[ExportMissingEvidence] = Field(default_factory=list)
+    intelligence: ExportIntelligence = Field(default_factory=ExportIntelligence)
+    narrative: str | None = None
+    narrative_status: str
+    narrative_reason: str | None = None
+    engine_version: str
+    created_at: str
+
+
+class ReportExportSnapshot(BaseModel):
+    email_id: str
+    generated_at: str
+    evidence: ExportEvidence
+    analysis: ExportAnalysis
+    metadata: ExportMetadata = Field(default_factory=ExportMetadata)
+    attachments: list[ExportAttachment] = Field(default_factory=list)
+    integrity: ExportIntegrity
+
+
+def _iso(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _signals(value: Any) -> list[ExportSignal]:
+    result: list[ExportSignal] = []
+    if not isinstance(value, list):
+        return result
+    for item in value:
+        try:
+            result.append(ExportSignal.model_validate(item))
+        except (ValidationError, TypeError, ValueError):
+            continue
+    return result
+
+
+def _missing(value: Any) -> list[ExportMissingEvidence]:
+    result: list[ExportMissingEvidence] = []
+    if not isinstance(value, list):
+        return result
+    for item in value:
+        try:
+            result.append(ExportMissingEvidence.model_validate(item))
+        except (ValidationError, TypeError, ValueError):
+            continue
+    return result
+
+
+def _reputations(value: Any) -> dict[str, ExportReputation]:
+    result: dict[str, ExportReputation] = {}
+    if not isinstance(value, dict):
+        return result
+    for key, item in value.items():
+        try:
+            result[str(key)] = ExportReputation.model_validate(item)
+        except (ValidationError, TypeError, ValueError):
+            continue
+    return result
+
+
+def _analysis_snapshot(analysis: AnalysisResult) -> ExportAnalysis:
+    intelligence = analysis.intelligence_results or {}
+    signals = _signals(analysis.signals)
+    return ExportAnalysis(
+        score=int(analysis.score),
+        risk_band=str(analysis.risk_band),
+        signals=signals,
+        missing_evidence=_missing(build_missing_evidence(signals)),
+        intelligence=ExportIntelligence(
+            domains=_reputations(intelligence.get("domains")),
+            hashes=_reputations(intelligence.get("hashes")),
+            missing=_missing(intelligence.get("missing")),
+        ),
+        narrative=analysis.narrative,
+        narrative_status=str(analysis.narrative_status),
+        narrative_reason=analysis.narrative_reason,
+        engine_version=str(analysis.engine_version),
+        created_at=_iso(analysis.created_at) or "",
+    )
+
+
+def _metadata_snapshot(parsed: ParsedEmail | None) -> ExportMetadata:
+    if parsed is None:
+        return ExportMetadata()
+    headers = parsed.headers if isinstance(parsed.headers, dict) else {}
+    clean_headers: dict[str, list[str]] = {}
+    for key, value in headers.items():
+        if isinstance(value, list):
+            clean_headers[str(key)] = [str(item) for item in value]
+    links = parsed.links if isinstance(parsed.links, list) else []
+    return ExportMetadata(
+        subject=parsed.subject,
+        from_address=parsed.from_address,
+        from_display_name=parsed.from_display_name,
+        to_addresses=[str(item) for item in parsed.to_addresses or []],
+        cc_addresses=[str(item) for item in parsed.cc_addresses or []],
+        reply_to_addresses=[str(item) for item in parsed.reply_to_addresses or []],
+        date_header=parsed.date_header,
+        date_parsed=_iso(parsed.date_parsed),
+        message_id=parsed.message_id,
+        headers=clean_headers,
+        body_charset=parsed.body_charset,
+        links=[dict(link) for link in links if isinstance(link, dict)],
+        multipart=bool(parsed.multipart),
+        part_count=parsed.part_count,
+        max_depth=parsed.max_depth,
+        defect_count=parsed.defect_count,
+        defect_types=[str(item) for item in parsed.defect_types or []],
+        parser_version=parsed.parser_version,
+    )
+
+
+def _attachments_snapshot(items: list[EmailAttachment]) -> list[ExportAttachment]:
+    result: list[ExportAttachment] = []
+    for item in items:
+        result.append(
+            ExportAttachment(
+                part_index=int(item.part_index),
+                category=str(item.category),
+                filename=item.filename,
+                declared_content_type=item.declared_content_type,
+                detected_content_type=item.detected_content_type,
+                content_disposition=item.content_disposition,
+                content_transfer_encoding=item.content_transfer_encoding,
+                size_bytes=item.size_bytes,
+                sha256=item.sha256,
+                decode_ok=bool(item.decode_ok),
+            )
+        )
+    return result
+
+
+async def _load_evidence(session: AsyncSession, email_id: UUID) -> EmailEvidence:
+    evidence = await session.scalar(
+        select(EmailEvidence).where(EmailEvidence.id == email_id)
+    )
+    if evidence is None or evidence.status == STATUS_DELETED:
+        raise NotFoundError
+    return evidence
+
+
+async def _load_analysis(session: AsyncSession, email_id: UUID) -> AnalysisResult:
+    analysis = await session.scalar(
+        select(AnalysisResult).where(AnalysisResult.email_evidence_id == email_id)
+    )
+    if analysis is None:
+        raise AnalysisNotPerformedError
+    return analysis
+
+
+async def _load_parsed(session: AsyncSession, email_id: UUID) -> ParsedEmail | None:
+    return await session.scalar(
+        select(ParsedEmail).where(ParsedEmail.email_evidence_id == email_id)
+    )
+
+
+async def _load_attachments(
+    session: AsyncSession, parsed_email_id: UUID
+) -> list[EmailAttachment]:
+    rows = await session.execute(
+        select(EmailAttachment)
+        .where(EmailAttachment.parsed_email_id == parsed_email_id)
+        .order_by(EmailAttachment.part_index)
+    )
+    return list(rows.scalars().all())
+
+
+def _verify_integrity(evidence: EmailEvidence, settings: Settings) -> ExportIntegrity:
+    store = EvidenceStore(settings.evidence_root, settings.max_upload_bytes)
+    try:
+        verified = store.verify(evidence.storage_id, evidence.sha256)
+    except EvidenceNotFoundError:
+        return ExportIntegrity(evidence_present=False, verified=None)
+    except EvidenceError as exc:
+        raise EvidenceStorageError from exc
+    return ExportIntegrity(evidence_present=True, verified=verified)
+
+
+async def assemble_report_snapshot(
+    email_id: UUID,
+    session_factory: SessionFactory,
+    settings: Settings,
+) -> ReportExportSnapshot:
+    """Load one UUID's persisted investigation data without mutating it."""
+    async with session_factory() as session:
+        evidence = await _load_evidence(session, email_id)
+        analysis = await _load_analysis(session, email_id)
+        parsed = await _load_parsed(session, email_id)
+        attachments = (
+            await _load_attachments(session, parsed.id) if parsed is not None else []
+        )
+        export_evidence = ExportEvidence(
+            email_id=str(evidence.id),
+            status=str(evidence.status),
+            sha256=evidence.sha256 or None,
+            size_bytes=int(evidence.size_bytes),
+            received_at=_iso(evidence.received_at),
+            parser_version=evidence.parser_version,
+            defect_count=evidence.defect_count,
+            failure_reason=evidence.failure_reason,
+        )
+        export_analysis = _analysis_snapshot(analysis)
+        export_metadata = _metadata_snapshot(parsed)
+        export_attachments = _attachments_snapshot(attachments)
+
+    # This read-only verification deliberately bypasses verify_integrity(),
+    # which writes an audit event on mismatch. No database write occurs here.
+    integrity = _verify_integrity(evidence, settings)
+    return ReportExportSnapshot(
+        email_id=str(email_id),
+        generated_at=_iso(datetime.now(UTC)) or "",
+        evidence=export_evidence,
+        analysis=export_analysis,
+        metadata=export_metadata,
+        attachments=export_attachments,
+        integrity=integrity,
+    )
