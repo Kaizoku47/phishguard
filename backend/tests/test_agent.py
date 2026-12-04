@@ -11,7 +11,7 @@ from uuid import UUID
 
 import pytest
 import pytest_asyncio
-from app.core.config import SYNTHETIC_TEST_TOKEN, Settings, get_settings
+from app.core.config import Settings, get_settings
 from app.db.session import create_session_factory
 from app.main import create_app
 from app.models import AnalysisResult, EmailEvidence, ParsedEmail
@@ -49,7 +49,6 @@ TEST_KEY = "test-nim-key"
 
 def make_settings(**overrides: Any) -> Settings:
     values: dict[str, Any] = {
-        "PHISHGUARD_SECRET_KEY": "test-secret-key-value",
         "PHISHGUARD_ENVIRONMENT": "test",
         "PHISHGUARD_AGENT_ENABLED": True,
         "PHISHGUARD_AGENT_API_KEY": TEST_KEY,
@@ -427,7 +426,6 @@ def test_enabled_agent_requires_non_placeholder_key() -> None:
     with pytest.raises(ValidationError, match="required"):
         Settings(
             _env_file=None,
-            PHISHGUARD_SECRET_KEY="test-secret-key-value",
             PHISHGUARD_ENVIRONMENT="test",
             PHISHGUARD_AGENT_ENABLED=True,
         )
@@ -443,7 +441,6 @@ def test_invalid_agent_endpoint_is_rejected() -> None:
 def test_agent_defaults_are_disabled_and_secret_safe() -> None:
     settings = Settings(
         _env_file=None,
-        PHISHGUARD_SECRET_KEY="test-secret-key-value",
         PHISHGUARD_ENVIRONMENT="test",
     )
     assert settings.agent_enabled is False
@@ -1418,8 +1415,9 @@ def api_client(db_setup: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     settings, _, _ = db_setup
     settings = settings.model_copy(
         update={
-            "api_token": SecretStr(SYNTHETIC_TEST_TOKEN),
             "evidence_root": tmp_path / "report-evidence",
+            "otx_api_key": None,
+            "rdap_enabled": False,
         }
     )
 
@@ -1431,18 +1429,18 @@ def api_client(db_setup: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         yield client
 
 
-def _auth() -> dict[str, str]:
-    return {"Authorization": f"Bearer {SYNTHETIC_TEST_TOKEN}"}
+def _headers() -> dict[str, str]:
+    return {}
 
 
-def test_report_requires_auth_and_valid_uuid(api_client: TestClient) -> None:
-    assert api_client.get("/api/v1/emails/not-a-uuid/report").status_code == 401
-    assert api_client.get("/api/v1/emails/not-a-uuid/report", headers=_auth()).status_code == 422
+def test_report_validates_uuid_without_a_token(api_client: TestClient) -> None:
+    assert api_client.get("/api/v1/emails/not-a-uuid/report").status_code == 422
+    assert api_client.get("/api/v1/emails/not-a-uuid/report", headers=_headers()).status_code == 422
 
 
 def test_report_returns_404_for_missing_email(api_client: TestClient) -> None:
     response = api_client.get(
-        f"/api/v1/emails/{'a' * 8}-0000-0000-0000-000000000000/report", headers=_auth()
+        f"/api/v1/emails/{'a' * 8}-0000-0000-0000-000000000000/report", headers=_headers()
     )
     assert response.status_code == 404
 
@@ -1460,10 +1458,10 @@ def test_report_returns_409_before_analysis(
     response = api_client.post(
         "/api/v1/emails",
         content=fixture.read_bytes(),
-        headers=_auth() | {"Content-Type": "message/rfc822"},
+        headers=_headers() | {"Content-Type": "message/rfc822"},
     )
     assert response.status_code == 201
-    report = api_client.get(f"/api/v1/emails/{response.json()['id']}/report", headers=_auth())
+    report = api_client.get(f"/api/v1/emails/{response.json()['id']}/report", headers=_headers())
     assert report.status_code == 409
     assert report.json() == {"detail": "Analysis has not been performed yet."}
 
@@ -1473,12 +1471,12 @@ def test_report_returns_200_with_unavailable_narrative(api_client: TestClient) -
     uploaded = api_client.post(
         "/api/v1/emails",
         content=fixture.read_bytes(),
-        headers=_auth() | {"Content-Type": "message/rfc822"},
+        headers=_headers() | {"Content-Type": "message/rfc822"},
     )
     assert uploaded.status_code == 201
     email_id = uploaded.json()["id"]
 
-    report = api_client.get(f"/api/v1/emails/{email_id}/report", headers=_auth())
+    report = api_client.get(f"/api/v1/emails/{email_id}/report", headers=_headers())
     assert report.status_code == 200
     body = report.json()
     assert body["email_id"] == email_id
@@ -1507,10 +1505,10 @@ def test_report_returns_200_when_narrative_unavailable(
     uploaded = api_client.post(
         "/api/v1/emails",
         content=fixture.read_bytes(),
-        headers=_auth() | {"Content-Type": "message/rfc822"},
+        headers=_headers() | {"Content-Type": "message/rfc822"},
     )
     assert uploaded.status_code == 201
-    report = api_client.get(f"/api/v1/emails/{uploaded.json()['id']}/report", headers=_auth())
+    report = api_client.get(f"/api/v1/emails/{uploaded.json()['id']}/report", headers=_headers())
     assert report.status_code == 200
     body = report.json()
     assert body["narrative"] is None
@@ -1539,10 +1537,10 @@ def test_report_includes_recorded_finding_in_narrative(
     uploaded = api_client.post(
         "/api/v1/emails",
         content=fixture.read_bytes(),
-        headers=_auth() | {"Content-Type": "message/rfc822"},
+        headers=_headers() | {"Content-Type": "message/rfc822"},
     )
     assert uploaded.status_code == 201
-    report = api_client.get(f"/api/v1/emails/{uploaded.json()['id']}/report", headers=_auth())
+    report = api_client.get(f"/api/v1/emails/{uploaded.json()['id']}/report", headers=_headers())
     assert report.status_code == 200
     assert "instruction-like header text" in report.json()["narrative"]
 
@@ -1552,11 +1550,12 @@ def test_deleted_evidence_report_returns_404(api_client: TestClient) -> None:
     uploaded = api_client.post(
         "/api/v1/emails",
         content=fixture.read_bytes(),
-        headers=_auth() | {"Content-Type": "message/rfc822"},
+        headers=_headers() | {"Content-Type": "message/rfc822"},
     )
     email_id = uploaded.json()["id"]
-    assert api_client.delete(f"/api/v1/emails/{email_id}", headers=_auth()).status_code == 200
-    assert api_client.get(f"/api/v1/emails/{email_id}/report", headers=_auth()).status_code == 404
+    assert api_client.delete(f"/api/v1/emails/{email_id}", headers=_headers()).status_code == 200
+    report = api_client.get(f"/api/v1/emails/{email_id}/report", headers=_headers())
+    assert report.status_code == 404
 
 
 # -- Completion finish reason (PG-237-06) -------------------------------------
@@ -1643,15 +1642,27 @@ def test_report_intelligence_helpers_reject_unvalidated_values() -> None:
         "provider": "otx",
         "reputation": None,
         "pulse_count": None,
+        "validation": None,
+        "false_positive": None,
     }
     assert _reputation_entries(None) == {}
     assert _reputation_entries("not-a-dict") == {}
     assert _missing_entries(None) == []
     assert _missing_entries([{"target": "domain:x.test", "reason": 42}, "junk"]) == []
-    assert [
-        item.model_dump()
-        for item in _missing_entries([{"target": "domain:x.test", "reason": "provider timeout"}])
-    ] == [{"target": "domain:x.test", "reason": "provider timeout"}]
+    entries = _missing_entries([{"target": "domain:x.test", "reason": "provider timeout"}])
+    assert [item.model_dump() for item in entries] == [
+        {
+            "target": "domain:x.test",
+            "reason": "provider timeout",
+            # Plain-language wording is derived from the stored code, so a
+            # reader never sees a bare machine identifier.
+            "reason_label": "AI provider too slow",
+            "reason_text": (
+                "The AI provider did not answer in time, so no summary was written. The risk "
+                "score does not depend on the summary."
+            ),
+        }
+    ]
 
     schema = IntelligenceSchema(domains=domains, hashes={}, missing=[])
     serialized = schema.model_dump(mode="json")
