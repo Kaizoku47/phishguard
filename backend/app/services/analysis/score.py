@@ -17,6 +17,9 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 ENGINE_VERSION = "1.0.0"
 
 # The single authoritative weight table. Signal construction reads from here.
+# Negative contributions are benign observations: they let legitimate-message
+# markers cancel false positives instead of piling up points. The final score is
+# still clamped to 0-100.
 SIGNAL_WEIGHTS: dict[str, int] = {
     "reply_to_mismatch": 20,
     "lookalike_sender_domain": 18,
@@ -27,9 +30,24 @@ SIGNAL_WEIGHTS: dict[str, int] = {
     "free_mail_sender": 8,
     "attachment_type_mismatch": 12,
     "archive_attachment": 10,
-    "html_form_count": 20,
+    "html_form_count": 5,
     "suspicious_tld": 8,
     "missing_date": 5,
+    # Tier 1 detection signals (added after the engine-quality probe).
+    "display_name_brand_mismatch": 25,
+    "anchor_text_brand_mismatch": 20,
+    "url_credential_path": 15,
+    "url_ip_literal": 15,
+    "deceptive_domain_keyword": 12,
+    "url_shortener": 12,
+    "attachment_risky_extension": 18,
+    # Evidence-backed signals (provider data, not heuristics).
+    "url_reputation_hit": 20,
+    "newly_registered_domain": 25,
+    "recently_registered_domain": 12,
+    # Benign markers. Negative so they can cancel false positives.
+    "benign_list_unsubscribe": -15,
+    "benign_domain_whitelisted": -20,
 }
 
 BAND_LOW = "low"

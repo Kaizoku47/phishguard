@@ -24,7 +24,7 @@ from app.models.analysis_result import NARRATIVE_DISABLED, NARRATIVE_UNAVAILABLE
 from app.services.analysis.agent import AgentContext, investigate
 from app.services.analysis.intel import collect_intelligence
 from app.services.analysis.score import ScoreResult, build_score_result
-from app.services.analysis.signals import evaluate_signals
+from app.services.analysis.signals import evaluate_intelligence_signals, evaluate_signals
 
 SessionFactory = async_sessionmaker[Any]
 
@@ -34,6 +34,7 @@ class _ParsedSnapshot:
     """Minimal immutable parsed-field view used by deterministic signals."""
 
     from_address: str | None
+    from_display_name: str | None
     reply_to_addresses: list[str] | None
     links: list[dict[str, Any]] | None
     html_body: str | None
@@ -58,6 +59,7 @@ def _snapshot(
     return (
         _ParsedSnapshot(
             from_address=parsed.from_address,
+            from_display_name=parsed.from_display_name,
             reply_to_addresses=list(parsed.reply_to_addresses or []),
             links=[dict(link) for link in (parsed.links or []) if isinstance(link, dict)],
             html_body=parsed.html_body,
@@ -105,13 +107,16 @@ async def analyse_and_persist(
 
     resolved_settings = settings or get_settings()
     signals = evaluate_signals(parsed_snapshot, attachment_snapshots)
-    result = build_score_result(signals)
     intelligence = await asyncio.to_thread(
         collect_intelligence,
         parsed_snapshot,
         attachment_snapshots,
         resolved_settings,
     )
+    # Provider-evidence signals run after collection and before scoring. A
+    # failed lookup leaves the entry absent, so it contributes nothing.
+    signals = [*signals, *evaluate_intelligence_signals(parsed_snapshot, intelligence)]
+    result = build_score_result(signals)
     if resolved_settings.agent_enabled:
         narrative_status, narrative_reason = NARRATIVE_UNAVAILABLE, "investigation pending"
     else:

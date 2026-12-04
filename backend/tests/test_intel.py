@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import re
 import time
 import tomllib
 from datetime import UTC, datetime, timedelta
@@ -12,12 +14,13 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from app.core.config import SYNTHETIC_TEST_TOKEN, Settings
+from app.core.config import Settings
 from app.services.analysis import intel
 from app.services.analysis.intel import (
     OTX_HOST,
     OTX_PORT,
     IntelligenceUnavailableError,
+    _is_unsafe_address,
     collect_intelligence,
     lookup_domain,
     lookup_hash,
@@ -30,8 +33,6 @@ REAL_SLEEP = time.sleep
 
 def make_settings(**overrides: Any) -> Settings:
     values: dict[str, Any] = {
-        "PHISHGUARD_SECRET_KEY": "test-secret-key-value",
-        "PHISHGUARD_API_TOKEN": SYNTHETIC_TEST_TOKEN,
         "PHISHGUARD_OTX_API_KEY": None,
         "PHISHGUARD_INTEL_TIMEOUT_SECONDS": 2,
         "PHISHGUARD_INTEL_MAX_RESPONSE_BYTES": 4096,
@@ -135,11 +136,19 @@ class FakeContext:
         return self.connection
 
 
+# The complete set of hosts this application may ever contact. Anything else is
+# a failure, which is what makes the SSRF guard testable rather than aspirational.
+ALLOWED_HOSTS = {OTX_HOST, intel.RDAP_BOOTSTRAP_HOST}
+
+
 @pytest.fixture(autouse=True)
 def isolated_intel(monkeypatch: pytest.MonkeyPatch) -> None:
     intel._CACHE.clear()
+    intel._RDAP_BOOTSTRAP = None
+    intel._RDAP_LAST_REQUEST = None
     monkeypatch.setattr(intel.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(intel, "MIN_REQUEST_INTERVAL_SECONDS", 0.0)
+    monkeypatch.setattr(intel, "RDAP_MIN_INTERVAL_SECONDS", 0.0)
     monkeypatch.setattr(intel, "_LAST_REQUEST_MONOTONIC", None)
 
 
@@ -147,11 +156,13 @@ def patch_network(
     monkeypatch: pytest.MonkeyPatch,
     connection: FakeConnection,
     answers: list[tuple[Any, str]] | None = None,
+    extra_hosts: set[str] | None = None,
 ) -> FakeContext:
     context = FakeContext(connection)
+    allowed = ALLOWED_HOSTS | (extra_hosts or set())
 
     def fake_getaddrinfo(host: str, port: int, type: int) -> list[tuple[Any, ...]]:
-        assert host == OTX_HOST
+        assert host in allowed, f"unexpected outbound host: {host}"
         assert port == OTX_PORT
         selected = answers or [(2, "93.184.216.34")]
         return [(family, 2, 6, "", (address, port)) for family, address in selected]
@@ -475,8 +486,15 @@ def test_collect_intelligence_never_fetches_email_urls(monkeypatch: pytest.Monke
     result = collect_intelligence(parsed, [], settings)
 
     assert "attacker.test" in result.domains
-    assert b"attacker.test" not in connection.sent.split(b"\r\n\r\n", 1)[0]
-    assert b"Host: otx.alienvault.com" in connection.sent
+    # The URL is sent to OTX as an *indicator*, never contacted directly: no
+    # connection is ever made to a host taken from message content.
+    hosts = set(re.findall(rb"Host: ([^\r]+)", connection.sent))
+    assert hosts <= {b"otx.alienvault.com", b"data.iana.org"}
+    for line in connection.sent.split(b"\r\n"):
+        if not line.startswith(b"GET "):
+            continue
+        target = line.split(b" ")[1]
+        assert target.startswith(b"/api/v1/indicators/") or target == b"/rdap/dns.json"
 
 
 # -- HTTP response framing ----------------------------------------------------
@@ -611,7 +629,7 @@ def test_invalid_provider_field_types_are_rejected(
     monkeypatch: pytest.MonkeyPatch, payload: dict[str, Any]
 ) -> None:
     connection = FakeConnection(http_response(200, payload))
-    patch_network(monkeypatch, connection)
+    patch_network(monkeypatch, connection, extra_hosts={"rdap.example.test"})
     settings = make_settings(PHISHGUARD_OTX_API_KEY="test-otx-key")
 
     with pytest.raises(IntelligenceUnavailableError, match="malformed_response"):
@@ -633,6 +651,13 @@ def test_extracted_fields_are_jsonb_safe(monkeypatch: pytest.MonkeyPatch) -> Non
 # -- API key validation -------------------------------------------------------
 
 
+def test_build_request_without_a_key_sends_no_credential_header() -> None:
+    """Keyless callers (RDAP) must not be rejected as "invalid api key"."""
+    raw = intel._build_request("/path", None, host="data.iana.org")
+    assert b"X-OTX-API-KEY" not in raw
+    assert b"Host: data.iana.org" in raw
+
+
 def test_build_request_accepts_valid_key() -> None:
     raw = intel._build_request("/path", SecretStr("Abc123"))
     assert b"X-OTX-API-KEY: Abc123\r\n" in raw
@@ -640,7 +665,7 @@ def test_build_request_accepts_valid_key() -> None:
 
 @pytest.mark.parametrize(
     "bad_key",
-    ["key\r\nX: y", "key\nx", "key\rx", "key\x00x", "key\x01x", "café", "key x", ""],
+    ["key\r\nX: y", "key\nx", "key\rx", "key\x00x", "key\x01x", "café", "key x"],
 )
 def test_build_request_rejects_invalid_api_key(bad_key: str) -> None:
     with pytest.raises(IntelligenceUnavailableError, match="invalid_api_key"):
@@ -810,7 +835,7 @@ def test_lookup_limit_records_bounded_missing_entries(monkeypatch: pytest.Monkey
     result = collect_intelligence(parsed, [], settings)
 
     assert len(result.domains) == 5
-    assert connection.sent.count(b"GET ") == 5
+    assert connection.sent.count(b"GET /api/v1/indicators/domain/") == 5
     skipped = [item for item in result.missing if item["reason"] == "lookup_limit_reached"]
     assert len(skipped) == 2
     assert all(item["target"].startswith("otx:domains:") for item in skipped)
@@ -903,3 +928,97 @@ def test_extremely_long_content_length_is_rejected(monkeypatch: pytest.MonkeyPat
 
     with pytest.raises(IntelligenceUnavailableError, match="malformed_response"):
         lookup_domain("example.com", settings)
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "127.0.0.1",  # loopback
+        "10.0.0.1",  # private
+        "169.254.169.254",  # link-local and metadata
+        "224.0.0.1",  # multicast
+        "240.0.0.1",  # reserved
+        "100.64.0.1",  # shared CGNAT space
+        "::1",  # IPv6 loopback
+        "fc00::1",  # IPv6 unique local
+        "fe80::1",  # IPv6 link-local
+        "ff02::1",  # IPv6 multicast
+    ],
+)
+def test_unsafe_dns_addresses_are_rejected(address: str) -> None:
+    assert _is_unsafe_address(ipaddress.ip_address(address)) is True
+
+
+@pytest.mark.parametrize("address", ["8.8.8.8", "2001:4860:4860::8888"])
+def test_public_dns_addresses_are_allowed(address: str) -> None:
+    assert _is_unsafe_address(ipaddress.ip_address(address)) is False
+
+
+def test_ipv4_mapped_loopback_is_rejected() -> None:
+    assert _is_unsafe_address(ipaddress.ip_address("::ffff:127.0.0.1")) is True
+
+
+# -- RDAP registration data ---------------------------------------------------
+
+
+def test_rdap_uses_only_bootstrap_listed_hosts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The RDAP host comes from the IANA bootstrap, never from message content."""
+    intel._RDAP_BOOTSTRAP = (
+        __import__("time").monotonic(),
+        {"com": "https://rdap.example.test/v1"},
+    )
+    payload = {
+        "objectClassName": "domain",
+        "events": [
+            {"eventAction": "registration", "eventDate": "2026-11-29T00:00:00Z"},
+            {"eventAction": "expiration", "eventDate": "2027-11-29T00:00:00Z"},
+        ],
+        "entities": [
+            {
+                "roles": ["registrar"],
+                "vcardArray": ["vcard", [["fn", {}, "text", "Example Registrar"]]],
+            }
+        ],
+    }
+    connection = FakeConnection(http_response(200, payload))
+    patch_network(monkeypatch, connection, extra_hosts={"rdap.example.test"})
+
+    value = intel.lookup_registration("example.com", make_settings())
+
+    assert value["provider"] == "rdap"
+    assert value["registered_at"].startswith("2026-11-29")
+    assert value["age_days"] >= 0
+    assert value["registrar"] == "Example Registrar"
+    assert b"Host: rdap.example.test" in connection.sent
+
+
+def test_rdap_rejects_tlds_absent_from_the_bootstrap(monkeypatch: pytest.MonkeyPatch) -> None:
+    intel._RDAP_BOOTSTRAP = (__import__("time").monotonic(), {"com": "https://rdap.example.test/v1"})
+    connection = FakeConnection(http_response(200, {"events": []}))
+    patch_network(monkeypatch, connection)
+
+    with pytest.raises(IntelligenceUnavailableError) as exc:
+        intel.lookup_registration("example.zz", make_settings())
+    assert exc.value.reason == "rdap_not_supported"
+    assert connection.sent == b""
+
+
+def test_registration_missing_when_event_absent(monkeypatch: pytest.MonkeyPatch) -> None:
+    intel._RDAP_BOOTSTRAP = (__import__("time").monotonic(), {"com": "https://rdap.example.test/v1"})
+    connection = FakeConnection(http_response(200, {"events": [{"eventAction": "expiration"}]}))
+    patch_network(monkeypatch, connection, extra_hosts={"rdap.example.test"})
+
+    with pytest.raises(IntelligenceUnavailableError) as exc:
+        intel.lookup_registration("example.com", make_settings())
+    assert exc.value.reason == "no_registration_event"
+
+
+def test_url_indicator_is_percent_encoded_and_bounded() -> None:
+    encoded = intel._normalize_url("https://Bad.Test/path?x=1")
+    assert encoded.startswith("https%3A%2F%2F")
+    assert "%3F" in encoded
+
+    with pytest.raises(IntelligenceUnavailableError):
+        intel._normalize_url("file:///etc/passwd")
+    with pytest.raises(IntelligenceUnavailableError):
+        intel._normalize_url("https://example.com/" + "a" * 3000)

@@ -26,10 +26,12 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
+from urllib.parse import quote, urlparse, urlsplit
 
 from pydantic import SecretStr
 
 from app.core.config import Settings
+from app.services.analysis.signals import registrable_domain
 
 PROVIDER_ID = "otx"
 OTX_HOST = "otx.alienvault.com"
@@ -42,7 +44,24 @@ OTX_API_HEADER = "X-OTX-API-KEY"
 OTX_ENDPOINTS = {
     "domain": "/api/v1/indicators/domain/{indicator}/general",
     "hash": "/api/v1/indicators/file/{indicator}/general",
+    "url": "/api/v1/indicators/url/{indicator}/general",
 }
+
+# RDAP: public registration data, no API key. The IANA bootstrap file is the
+# only fixed host; every other host is taken from that file, never from message
+# content, so a lookalike domain cannot steer the request at an arbitrary host.
+RDAP_BOOTSTRAP_HOST = "data.iana.org"
+RDAP_BOOTSTRAP_PATH = "/rdap/dns.json"
+RDAP_BOOTSTRAP_TTL_SECONDS = 24 * 60 * 60
+RDAP_MAX_LOOKUPS = 3
+RDAP_MIN_INTERVAL_SECONDS = 1.0
+RDAP_NEW_DOMAIN_DAYS = 30
+RDAP_RECENT_DOMAIN_DAYS = 90
+
+_RDAP_BOOTSTRAP: tuple[float, dict[str, str]] | None = None
+_RDAP_BOOTSTRAP_LOCK = threading.Lock()
+_RDAP_LAST_REQUEST: float | None = None
+_RDAP_PACING_LOCK = threading.Lock()
 
 CACHE_TTL_SECONDS = 24 * 60 * 60
 CACHE_CAPACITY = 256
@@ -91,12 +110,16 @@ class IntelligenceResult:
 
     domains: dict[str, dict[str, Any]] = field(default_factory=dict)
     hashes: dict[str, dict[str, Any]] = field(default_factory=dict)
+    urls: dict[str, dict[str, Any]] = field(default_factory=dict)
+    registrations: dict[str, dict[str, Any]] = field(default_factory=dict)
     missing: list[dict[str, str]] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "domains": deepcopy(self.domains),
             "hashes": deepcopy(self.hashes),
+            "urls": deepcopy(self.urls),
+            "registrations": deepcopy(self.registrations),
             "missing": list(self.missing),
         }
 
@@ -144,6 +167,9 @@ def _is_unsafe_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -
         or candidate.is_multicast
         or candidate.is_reserved
         or candidate.is_unspecified
+        # is_private/is_reserved do not cover shared CGNAT space (100.64/10)
+        # on supported Python versions. Reject every non-global address.
+        or not candidate.is_global
         or str(candidate) in METADATA_ADDRESSES
         or str(address) in METADATA_ADDRESSES
     )
@@ -221,19 +247,30 @@ def _validate_api_key(key: str) -> None:
         raise IntelligenceUnavailableError("invalid_api_key")
 
 
-def _build_request(path: str, api_key: SecretStr | None) -> bytes:
+def _build_request(
+    path: str,
+    api_key: SecretStr | None,
+    host: str = OTX_HOST,
+    extra_headers: tuple[tuple[str, str], ...] = (),
+) -> bytes:
     key = api_key.get_secret_value() if api_key is not None else ""
-    _validate_api_key(key)
-    lines = [
-        f"GET {path} HTTP/1.1",
-        f"Host: {OTX_HOST}",
-        f"{OTX_API_HEADER}: {key}" if key else "",
-        "Accept: application/json",
-        "User-Agent: phishguard-backend/2.3.6",
-        "Connection: close",
-        "",
-        "",
-    ]
+    if key:
+        # Keyless callers (RDAP) legitimately send no credential header.
+        _validate_api_key(key)
+    lines = [f"GET {path} HTTP/1.1", f"Host: {host}"]
+    if key:
+        lines.append(f"{OTX_API_HEADER}: {key}")
+    for name, value in extra_headers:
+        lines.append(f"{name}: {value}")
+    lines.extend(
+        [
+            "Accept: application/json",
+            "User-Agent: phishguard-backend/2.3.6",
+            "Connection: close",
+            "",
+            "",
+        ]
+    )
     return "\r\n".join(lines).encode("ascii")
 
 
@@ -423,6 +460,8 @@ def _pinned_https_get(
     api_key: SecretStr | None,
     settings: Settings,
     pinned: tuple[int, ipaddress.IPv4Address | ipaddress.IPv6Address],
+    host: str = OTX_HOST,
+    port: int = OTX_PORT,
 ) -> bytes:
     """Make one request over a socket pinned to a previously validated IP."""
     family, address = pinned
@@ -433,9 +472,9 @@ def _pinned_https_get(
         if remaining <= 0:
             raise TimeoutError
         sock.settimeout(remaining)
-        sock.connect((str(address), OTX_PORT))
+        sock.connect((str(address), port))
         context = ssl.create_default_context()
-        connection = context.wrap_socket(sock, server_hostname=OTX_HOST)
+        connection = context.wrap_socket(sock, server_hostname=host)
     except TimeoutError:
         with contextlib.suppress(OSError):
             sock.close()
@@ -446,7 +485,7 @@ def _pinned_https_get(
         raise IntelligenceUnavailableError("tls_failure") from None
 
     try:
-        connection.sendall(_build_request(path, api_key))
+        connection.sendall(_build_request(path, api_key, host=host))
         raw = _read_capped(connection, settings.intel_max_response_bytes, deadline)
     except TimeoutError:
         raise IntelligenceUnavailableError("provider_timeout") from None
@@ -526,6 +565,23 @@ def _extract_minimal_fields(payload: dict[str, Any]) -> dict[str, Any]:
                 raise IntelligenceUnavailableError("malformed_response")
             result["pulse_count"] = count
 
+    # Whitelist / popularity observations. Included only when the provider sends
+    # them, so responses without these fields keep their previous shape.
+    if "validation" in payload:
+        validation = payload["validation"]
+        if isinstance(validation, list):
+            names = [
+                str(item.get("name"))[:64]
+                for item in validation
+                if isinstance(item, dict) and isinstance(item.get("name"), str)
+            ]
+            result["validation"] = names[:8]
+
+    if "false_positive" in payload:
+        false_positive = payload["false_positive"]
+        if isinstance(false_positive, bool):
+            result["false_positive"] = false_positive
+
     if not recognized:
         raise IntelligenceUnavailableError("malformed_response")
     return result
@@ -569,14 +625,17 @@ def _cache_put(key: tuple[str, str, str], value: dict[str, Any]) -> None:
 
 
 def _lookup(operation: str, indicator: str, settings: Settings) -> dict[str, Any]:
+    # An unconfigured provider must report as unconfigured even when a cached
+    # result exists, otherwise removing the key silently keeps serving provider
+    # data that can no longer be refreshed or justified.
+    api_key = settings.otx_api_key
+    if api_key is None:
+        raise IntelligenceUnavailableError("api_key_not_configured")
+
     key = _cache_key(operation, indicator)
     cached = _cache_get(key)
     if cached is not None:
         return cached
-
-    api_key = settings.otx_api_key
-    if api_key is None:
-        raise IntelligenceUnavailableError("api_key_not_configured")
 
     path = OTX_ENDPOINTS[operation].format(indicator=indicator)
     value = _request_json(path, api_key, settings)
@@ -592,6 +651,199 @@ def lookup_domain(domain: str, settings: Settings) -> dict[str, Any]:
 def lookup_hash(sha256: str, settings: Settings) -> dict[str, Any]:
     """Look up one normalized SHA-256 indicator through the shared guard."""
     return _lookup("hash", _normalize_hash(sha256), settings)
+
+
+def _normalize_url(value: str) -> str:
+    """Normalize a body URL into a safe OTX indicator.
+
+    Only http(s), no fragment, bounded length. The indicator is percent-encoded
+    before it is placed in a URL path.
+    """
+    if not isinstance(value, str) or not value.strip():
+        raise IntelligenceUnavailableError("invalid_indicator")
+    candidate = value.strip()
+    if len(candidate) > 2048:
+        raise IntelligenceUnavailableError("invalid_indicator")
+    try:
+        parts = urlsplit(candidate)
+    except ValueError:
+        raise IntelligenceUnavailableError("invalid_indicator") from None
+    if parts.scheme.lower() not in {"http", "https"} or not parts.hostname:
+        raise IntelligenceUnavailableError("invalid_indicator")
+    if any(character.isspace() for character in candidate):
+        raise IntelligenceUnavailableError("invalid_indicator")
+    rebuilt = urlsplit(candidate)._replace(fragment="").geturl()
+    if len(rebuilt) > 2048:
+        raise IntelligenceUnavailableError("invalid_indicator")
+    return quote(rebuilt, safe="")
+
+
+def _rdap_pace() -> None:
+    """Conservative RDAP pacing, independent of OTX pacing."""
+    global _RDAP_LAST_REQUEST
+    with _RDAP_PACING_LOCK:
+        now = time.monotonic()
+        if _RDAP_LAST_REQUEST is not None:
+            remaining = RDAP_MIN_INTERVAL_SECONDS - (now - _RDAP_LAST_REQUEST)
+            if remaining > 0:
+                time.sleep(remaining)
+        _RDAP_LAST_REQUEST = time.monotonic()
+
+
+def _rdap_bootstrap_hosts(settings: Settings) -> dict[str, str]:
+    """Return {tld: rdap base url} from the IANA bootstrap file.
+
+    The bootstrap host is the only fixed external dependency here. Every RDAP
+    endpoint is taken from that file, so message content can never steer a
+    request at an arbitrary host.
+    """
+    global _RDAP_BOOTSTRAP
+    with _RDAP_BOOTSTRAP_LOCK:
+        stored = _RDAP_BOOTSTRAP
+        if stored is not None and time.monotonic() - stored[0] < RDAP_BOOTSTRAP_TTL_SECONDS:
+            return stored[1]
+
+    pinned = _validate_dns(RDAP_BOOTSTRAP_HOST)
+    raw = _pinned_https_get(
+        RDAP_BOOTSTRAP_PATH,
+        None,
+        settings,
+        pinned,
+        host=RDAP_BOOTSTRAP_HOST,
+        port=443,
+    )
+    status, _, body = _parse_http_response(raw, settings.intel_max_response_bytes)
+    if status != 200:
+        raise IntelligenceUnavailableError("provider_http_error")
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise IntelligenceUnavailableError("malformed_response") from None
+    services = payload.get("services") if isinstance(payload, dict) else None
+    if not isinstance(services, list):
+        raise IntelligenceUnavailableError("malformed_response")
+
+    mapping: dict[str, str] = {}
+    for service in services:
+        if not isinstance(service, list) or len(service) != 2:
+            continue
+        tlds, endpoints = service
+        if not isinstance(tlds, list) or not isinstance(endpoints, list):
+            continue
+        endpoint = next(
+            (
+                url
+                for url in endpoints
+                if isinstance(url, str)
+                and url.startswith("https://")
+                and not urlparse(url).query
+                and not urlparse(url).fragment
+            ),
+            None,
+        )
+        if endpoint is None:
+            continue
+        for tld in tlds:
+            if isinstance(tld, str) and tld:
+                mapping.setdefault(tld.lower(), endpoint.rstrip("/"))
+
+    if not mapping:
+        raise IntelligenceUnavailableError("malformed_response")
+    with _RDAP_BOOTSTRAP_LOCK:
+        _RDAP_BOOTSTRAP = (time.monotonic(), mapping)
+    return mapping
+
+
+def _rdap_registrar(payload: dict[str, Any]) -> str | None:
+    for entity in payload.get("entities") or []:
+        if not isinstance(entity, dict) or "registrar" not in (entity.get("roles") or []):
+            continue
+        vcard = entity.get("vcardArray")
+        if not isinstance(vcard, list) or len(vcard) != 2 or not isinstance(vcard[1], list):
+            continue
+        for entry in vcard[1]:
+            if isinstance(entry, list) and entry[:1] == ["fn"] and isinstance(entry[3], str):
+                return entry[3][:96]
+    return None
+
+
+def lookup_registration(domain: str, settings: Settings) -> dict[str, Any]:
+    """Registration date and registrar for one registrable domain, via RDAP.
+
+    Only hosts listed in the IANA bootstrap are contacted. The registrable
+    domain comes from the already-normalized message data, never raw input.
+    """
+    normalized = _normalize_domain(domain)
+    tld = normalized.rsplit(".", 1)[-1]
+    hosts = _rdap_bootstrap_hosts(settings)
+    base = hosts.get(tld)
+    if not base:
+        raise IntelligenceUnavailableError("rdap_not_supported")
+
+    parts = urlparse(base)
+    if parts.scheme != "https" or not parts.hostname:
+        raise IntelligenceUnavailableError("invalid_indicator")
+    pinned = _validate_dns(parts.hostname)
+    _rdap_pace()
+    path = f"{parts.path.rstrip('/')}/domain/{normalized}"
+    raw = _pinned_https_get(
+        path,
+        None,
+        settings,
+        pinned,
+        host=parts.hostname,
+        port=parts.port or 443,
+    )
+    status, _, body = _parse_http_response(raw, settings.intel_max_response_bytes)
+    if 300 <= status < 400:
+        raise IntelligenceUnavailableError("redirect_refused")
+    if status == 404:
+        raise IntelligenceUnavailableError("not_found")
+    if status == 429:
+        raise IntelligenceUnavailableError("provider_rate_limited")
+    if status in (401, 403):
+        raise IntelligenceUnavailableError("unauthorized")
+    if status >= 500:
+        raise IntelligenceUnavailableError("provider_server_error")
+    if status != 200:
+        raise IntelligenceUnavailableError("provider_http_error")
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise IntelligenceUnavailableError("malformed_response") from None
+    if not isinstance(payload, dict):
+        raise IntelligenceUnavailableError("malformed_response")
+
+    registered_at: datetime | None = None
+    for event in payload.get("events") or []:
+        if not isinstance(event, dict):
+            continue
+        if event.get("eventAction") == "registration" and isinstance(
+            event.get("eventDate"), str
+        ):
+            raw_date = event["eventDate"]
+            try:
+                # RDAP publishes ISO 8601, e.g. "1997-09-15T04:00:00Z".
+                registered_at = datetime.fromisoformat(raw_date.replace("Z", "+00:00"))
+            except ValueError:
+                try:
+                    registered_at = parsedate_to_datetime(raw_date)
+                except (TypeError, ValueError):
+                    registered_at = None
+            break
+
+    if registered_at is None:
+        raise IntelligenceUnavailableError("no_registration_event")
+    if registered_at.tzinfo is None:
+        registered_at = registered_at.replace(tzinfo=UTC)
+
+    age_days = (datetime.now(UTC) - registered_at).days
+    return {
+        "provider": "rdap",
+        "registered_at": registered_at.isoformat().replace("+00:00", "Z"),
+        "age_days": max(0, age_days),
+        "registrar": _rdap_registrar(payload),
+    }
 
 
 def _missing(target: str, reason: str) -> dict[str, str]:
@@ -627,9 +879,18 @@ def collect_intelligence(parsed: Any, attachments: Any, settings: Settings) -> I
         with contextlib.suppress(IntelligenceUnavailableError):
             hashes.append(_normalize_hash(digest))
 
+    urls: list[str] = []
+    for link in getattr(parsed, "links", []) or []:
+        url = link.get("url") if isinstance(link, dict) else getattr(link, "url", None)
+        if not isinstance(url, str):
+            continue
+        with contextlib.suppress(IntelligenceUnavailableError):
+            urls.append(_normalize_url(url))
+
     for operation, indicators, target_bucket, result_bucket in (
         ("domain", dict.fromkeys(domains), "domains", result.domains),
         ("hash", dict.fromkeys(hashes), "hashes", result.hashes),
+        ("url", dict.fromkeys(urls), "urls", result.urls),
     ):
         ordered = list(indicators)
         for indicator in ordered[:MAX_LOOKUPS_PER_OPERATION]:
@@ -643,4 +904,43 @@ def collect_intelligence(parsed: Any, attachments: Any, settings: Settings) -> I
         for indicator in ordered[MAX_LOOKUPS_PER_OPERATION:]:
             target = f"{PROVIDER_ID}:{target_bucket}:{indicator}"
             result.missing.append(_missing(target, "lookup_limit_reached"))
+
+    if not getattr(settings, "rdap_enabled", True):
+        return result
+
+    # Registration age via RDAP (no API key). The sender domain goes first: it
+    # is the domain the message claims to come from.
+    registrable: list[str] = []
+    from_address = getattr(parsed, "from_address", None)
+    if isinstance(from_address, str) and "@" in from_address:
+        sender = registrable_domain(from_address.rsplit("@", 1)[1])
+        if sender:
+            registrable.append(sender)
+    for host in domains:
+        candidate = registrable_domain(host)
+        if candidate and candidate not in registrable:
+            registrable.append(candidate)
+
+    for candidate in registrable[:RDAP_MAX_LOOKUPS]:
+        target = f"rdap:registrations:{candidate}"
+        cache_key = _cache_key("registration", candidate)
+        cached = _cache_get(cache_key)
+        if cached is not None:
+            result.registrations[candidate] = cached
+            continue
+        try:
+            value = lookup_registration(candidate, settings)
+        except IntelligenceUnavailableError as exc:
+            result.missing.append(_missing(target, exc.reason))
+            continue
+        except (OSError, ValueError, KeyError, TypeError):
+            result.missing.append(_missing(target, "provider_error"))
+            continue
+        _cache_put(cache_key, value)
+        result.registrations[candidate] = value
+
+    for candidate in registrable[RDAP_MAX_LOOKUPS:]:
+        result.missing.append(
+            _missing(f"rdap:registrations:{candidate}", "lookup_limit_reached")
+        )
     return result
