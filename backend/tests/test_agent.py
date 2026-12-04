@@ -684,7 +684,10 @@ def test_server_error_backoff_is_bounded_by_deadline(
 
 def test_deadline_socket_stops_receive_after_expiry() -> None:
     clock = {"t": 100.0}
-    proxy = _DeadlineSocket(_ScriptedSocket([], clock), clock["t"])
+    # A literal deadline such as 100.0 only looks expired on a host that has
+    # been up for more than 100 seconds; a freshly booted CI runner has not, so
+    # the deadline must be derived from the same clock the proxy reads.
+    proxy = _DeadlineSocket(_ScriptedSocket([], clock), agent_module.time.monotonic() - 1)
     with pytest.raises(TimeoutError, match="provider timeout"):
         proxy.recv(1)
 
