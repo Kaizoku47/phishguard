@@ -247,9 +247,7 @@ def _attachments_snapshot(items: list[EmailAttachment]) -> list[ExportAttachment
 
 
 async def _load_evidence(session: AsyncSession, email_id: UUID) -> EmailEvidence:
-    evidence = await session.scalar(
-        select(EmailEvidence).where(EmailEvidence.id == email_id)
-    )
+    evidence = await session.scalar(select(EmailEvidence).where(EmailEvidence.id == email_id))
     if evidence is None or evidence.status == STATUS_DELETED:
         raise NotFoundError
     return evidence
@@ -270,9 +268,7 @@ async def _load_parsed(session: AsyncSession, email_id: UUID) -> ParsedEmail | N
     )
 
 
-async def _load_attachments(
-    session: AsyncSession, parsed_email_id: UUID
-) -> list[EmailAttachment]:
+async def _load_attachments(session: AsyncSession, parsed_email_id: UUID) -> list[EmailAttachment]:
     rows = await session.execute(
         select(EmailAttachment)
         .where(EmailAttachment.parsed_email_id == parsed_email_id)
@@ -302,9 +298,7 @@ async def assemble_report_snapshot(
         evidence = await _load_evidence(session, email_id)
         analysis = await _load_analysis(session, email_id)
         parsed = await _load_parsed(session, email_id)
-        attachments = (
-            await _load_attachments(session, parsed.id) if parsed is not None else []
-        )
+        attachments = await _load_attachments(session, parsed.id) if parsed is not None else []
         export_evidence = ExportEvidence(
             email_id=str(evidence.id),
             status=str(evidence.status),

@@ -95,9 +95,7 @@ def test_provider_whitelist_is_a_benign_signal() -> None:
     assert fired["benign_domain_whitelisted"] == -20
 
     unknown = intel(domains={"example.test": {"provider": "otx", "pulse_count": 50}})
-    assert "benign_domain_whitelisted" not in ids(
-        evaluate_intelligence_signals(parsed(), unknown)
-    )
+    assert "benign_domain_whitelisted" not in ids(evaluate_intelligence_signals(parsed(), unknown))
 
 
 def test_intelligence_signals_change_the_band() -> None:
@@ -122,11 +120,14 @@ def test_intelligence_signals_change_the_band() -> None:
 
 def test_benign_evidence_cannot_drive_the_score_below_zero() -> None:
     evidence = intel(
-        domains={"example.test": {"provider": "otx", "pulse_count": 0,
-                                  "validation": ["Whitelisted domain"]}}
+        domains={
+            "example.test": {
+                "provider": "otx",
+                "pulse_count": 0,
+                "validation": ["Whitelisted domain"],
+            }
+        }
     )
-    result = build_score_result(
-        evaluate_intelligence_signals(parsed(), evidence)
-    )
+    result = build_score_result(evaluate_intelligence_signals(parsed(), evidence))
     assert result.score == 0
     assert result.risk_band == "low"

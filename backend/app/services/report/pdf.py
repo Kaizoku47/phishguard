@@ -35,6 +35,7 @@ from app.services.report.snapshot import ReportExportSnapshot
 FONT_SANS = "Helvetica"
 FONT_MONO = "Courier"
 
+
 def _register_local_font(name: str, path: str) -> bool:
     try:
         pdfmetrics.registerFont(TTFont(name, path))
@@ -70,33 +71,72 @@ _ALT = colors.HexColor("#F3F4F6")
 
 _styles = getSampleStyleSheet()
 TITLE = ParagraphStyle(
-    "PHGTitle", parent=_styles["Title"], fontName=FONT_SANS, fontSize=20,
-    leading=24, textColor=_TEXT, spaceAfter=6,
+    "PHGTitle",
+    parent=_styles["Title"],
+    fontName=FONT_SANS,
+    fontSize=20,
+    leading=24,
+    textColor=_TEXT,
+    spaceAfter=6,
 )
 SUBTITLE = ParagraphStyle(
-    "PHGSubtitle", parent=_styles["Normal"], fontName=FONT_SANS, fontSize=10,
-    leading=14, textColor=_MUTED, spaceAfter=10,
+    "PHGSubtitle",
+    parent=_styles["Normal"],
+    fontName=FONT_SANS,
+    fontSize=10,
+    leading=14,
+    textColor=_MUTED,
+    spaceAfter=10,
 )
 HEADING = ParagraphStyle(
-    "PHGHeading", parent=_styles["Heading2"], fontName=FONT_SANS, fontSize=13,
-    leading=16, textColor=_DARK_NAVY, spaceBefore=10, spaceAfter=5, keepWithNext=1,
+    "PHGHeading",
+    parent=_styles["Heading2"],
+    fontName=FONT_SANS,
+    fontSize=13,
+    leading=16,
+    textColor=_DARK_NAVY,
+    spaceBefore=10,
+    spaceAfter=5,
+    keepWithNext=1,
 )
 BODY = ParagraphStyle(
-    "PHGBody", parent=_styles["BodyText"], fontName=FONT_SANS, fontSize=9,
-    leading=12.5, textColor=_TEXT, alignment=TA_LEFT, splitLongWords=1,
-    wordWrap="CJK", spaceAfter=4,
+    "PHGBody",
+    parent=_styles["BodyText"],
+    fontName=FONT_SANS,
+    fontSize=9,
+    leading=12.5,
+    textColor=_TEXT,
+    alignment=TA_LEFT,
+    splitLongWords=1,
+    wordWrap="CJK",
+    spaceAfter=4,
 )
 NOTE = ParagraphStyle(
-    "PHGNote", parent=BODY, fontSize=8, leading=10.5, textColor=_MUTED,
+    "PHGNote",
+    parent=BODY,
+    fontSize=8,
+    leading=10.5,
+    textColor=_MUTED,
 )
 CELL = ParagraphStyle(
-    "PHGCell", parent=BODY, fontSize=8, leading=10.5, spaceAfter=0,
+    "PHGCell",
+    parent=BODY,
+    fontSize=8,
+    leading=10.5,
+    spaceAfter=0,
 )
 CODE = ParagraphStyle(
-    "PHGCode", parent=CELL, fontName=FONT_MONO, fontSize=7.3, leading=9.5,
+    "PHGCode",
+    parent=CELL,
+    fontName=FONT_MONO,
+    fontSize=7.3,
+    leading=9.5,
 )
 CELL_HEAD = ParagraphStyle(
-    "PHGCellHead", parent=CELL, fontName=FONT_SANS, textColor=colors.white,
+    "PHGCellHead",
+    parent=CELL,
+    fontName=FONT_SANS,
+    textColor=colors.white,
 )
 
 
@@ -130,9 +170,7 @@ def _kv_table(rows: list[tuple[str, object]], width: float = 170 * mm) -> Table:
     return table
 
 
-def _grid_table(
-    headers: list[str], rows: list[list[object]], widths: list[float]
-) -> Table:
+def _grid_table(headers: list[str], rows: list[list[object]], widths: list[float]) -> Table:
     data = [[_p(header, CELL_HEAD) for header in headers]]
     data.extend([_p(cell, CELL) for cell in row] for row in rows)
     if len(data) == 1:
@@ -229,8 +267,6 @@ def _fit_footer_text(
     return (trimmed + suffix if trimmed else NA), min_font_size
 
 
-
-
 def _regions_overlap(a: dict[str, float], b: dict[str, float]) -> bool:
     return a["x0"] < b["x1"] and b["x0"] < a["x1"] and a["y0"] < b["y1"] and b["y0"] < a["y1"]
 
@@ -240,12 +276,27 @@ def _footer_regions(page_width: float) -> list[dict[str, float]]:
     timestamp_x = FOOTER_MARGIN + FOOTER_LEFT_WIDTH
     timestamp_w = max(1.0, page_width - FOOTER_MARGIN - timestamp_x)
     return [
-        {"name": "left", "x0": FOOTER_MARGIN, "x1": timestamp_x,
-         "y0": FOOTER_TEXT_Y - mm, "y1": FOOTER_LINE_Y},
-        {"name": "timestamp", "x0": timestamp_x, "x1": timestamp_x + timestamp_w,
-         "y0": FOOTER_TEXT_Y - mm, "y1": FOOTER_LINE_Y},
-        {"name": "page_number", "x0": timestamp_x, "x1": timestamp_x + timestamp_w,
-         "y0": 0.0, "y1": FOOTER_PAGE_Y + mm},
+        {
+            "name": "left",
+            "x0": FOOTER_MARGIN,
+            "x1": timestamp_x,
+            "y0": FOOTER_TEXT_Y - mm,
+            "y1": FOOTER_LINE_Y,
+        },
+        {
+            "name": "timestamp",
+            "x0": timestamp_x,
+            "x1": timestamp_x + timestamp_w,
+            "y0": FOOTER_TEXT_Y - mm,
+            "y1": FOOTER_LINE_Y,
+        },
+        {
+            "name": "page_number",
+            "x0": timestamp_x,
+            "x1": timestamp_x + timestamp_w,
+            "y0": 0.0,
+            "y1": FOOTER_PAGE_Y + mm,
+        },
     ]
 
 
@@ -279,8 +330,6 @@ def _page_decorator(snapshot: ReportExportSnapshot):
         canvas.restoreState()
 
     return decorate
-
-
 
 
 class NumberedCanvas(canvas.Canvas):
@@ -386,8 +435,12 @@ def render_report_pdf(snapshot: ReportExportSnapshot) -> bytes:
         _grid_table(
             ["Finding", "Severity", "Status", "Contribution"],
             [
-                [s.id, s.severity, "Evaluated" if s.evaluated else NOT_EVALUATED,
-                 f"{s.contribution} points" if s.evaluated else "0 points (not evaluated)"]
+                [
+                    s.id,
+                    s.severity,
+                    "Evaluated" if s.evaluated else NOT_EVALUATED,
+                    f"{s.contribution} points" if s.evaluated else "0 points (not evaluated)",
+                ]
                 for s in snapshot.analysis.signals
             ],
             [65 * mm, 30 * mm, 30 * mm, 45 * mm],
@@ -429,8 +482,10 @@ def render_report_pdf(snapshot: ReportExportSnapshot) -> bytes:
                 ("Message-ID", snapshot.metadata.message_id),
                 ("Return-Path", ", ".join(headers.get("return-path", [])) or "Header not present"),
                 ("Received", ", ".join(headers.get("received", [])) or "Header not present"),
-                ("Authentication-Results",
-                 ", ".join(headers.get("authentication-results", [])) or "Header not present"),
+                (
+                    "Authentication-Results",
+                    ", ".join(headers.get("authentication-results", [])) or "Header not present",
+                ),
                 ("Multipart", snapshot.metadata.multipart),
                 ("MIME parts", snapshot.metadata.part_count),
                 ("Maximum depth", snapshot.metadata.max_depth),
@@ -453,15 +508,21 @@ def render_report_pdf(snapshot: ReportExportSnapshot) -> bytes:
             [
                 ("Sender address", snapshot.metadata.from_address),
                 ("Sender display name", snapshot.metadata.from_display_name),
-                ("Reply-To addresses",
-                 ", ".join(snapshot.metadata.reply_to_addresses) or "Header not present"),
-                ("Domain reputation", ", ".join(
-                    (
-                        f"{key}: provider={entry.provider or NA}, "
-                        f"reputation={entry.reputation}, pulses={entry.pulse_count}"
+                (
+                    "Reply-To addresses",
+                    ", ".join(snapshot.metadata.reply_to_addresses) or "Header not present",
+                ),
+                (
+                    "Domain reputation",
+                    ", ".join(
+                        (
+                            f"{key}: provider={entry.provider or NA}, "
+                            f"reputation={entry.reputation}, pulses={entry.pulse_count}"
+                        )
+                        for key, entry in snapshot.analysis.intelligence.domains.items()
                     )
-                    for key, entry in snapshot.analysis.intelligence.domains.items()
-                ) or "No matching result returned"),
+                    or "No matching result returned",
+                ),
                 ("Authentication outcome", "Not verified — sender-controlled header not evaluated"),
             ]
         )
@@ -510,8 +571,11 @@ def render_report_pdf(snapshot: ReportExportSnapshot) -> bytes:
             ["Part", "Filename", "Declared", "Detected", "Size", "SHA-256", "Decoded"],
             [
                 [
-                    item.part_index, item.filename, item.declared_content_type,
-                    item.detected_content_type, item.size_bytes,
+                    item.part_index,
+                    item.filename,
+                    item.declared_content_type,
+                    item.detected_content_type,
+                    item.size_bytes,
                     item.sha256 or "Digest unavailable — decoding failed",
                     "Yes" if item.decode_ok else "No",
                 ]
@@ -575,7 +639,9 @@ def render_report_pdf(snapshot: ReportExportSnapshot) -> bytes:
             ["Signal", "Severity", "Status", "Contribution", "Explanation"],
             [
                 [
-                    s.id, s.severity, "Evaluated" if s.evaluated else NOT_EVALUATED,
+                    s.id,
+                    s.severity,
+                    "Evaluated" if s.evaluated else NOT_EVALUATED,
                     f"{s.contribution} points" if s.evaluated else "0 points (not evaluated)",
                     s.reason,
                 ]
@@ -600,9 +666,11 @@ def render_report_pdf(snapshot: ReportExportSnapshot) -> bytes:
                 ("Evidence UUID", snapshot.evidence.email_id),
                 ("Evidence SHA-256", snapshot.evidence.sha256 or NA),
                 ("Integrity verification", _integrity_label(snapshot)),
-                ("Verification timestamp",
-                 snapshot.integrity.verification_timestamp
-                 or "Not available from the integrity endpoint"),
+                (
+                    "Verification timestamp",
+                    snapshot.integrity.verification_timestamp
+                    or "Not available from the integrity endpoint",
+                ),
                 ("Evidence file present", "Yes" if snapshot.integrity.evidence_present else "No"),
                 ("Original filename", "Not available from the report API"),
             ]

@@ -44,15 +44,11 @@ REASON_EXPLANATIONS: dict[str, ReasonExplanation] = {
     ),
     "invalid_api_key": ReasonExplanation(
         label="Intelligence key rejected",
-        detail=(
-            "The configured API key was rejected as malformed before any request was sent."
-        ),
+        detail=("The configured API key was rejected as malformed before any request was sent."),
     ),
     "unauthorized": ReasonExplanation(
         label="Intelligence key rejected",
-        detail=(
-            "The provider refused the configured API key. Replace the key to restore lookups."
-        ),
+        detail=("The provider refused the configured API key. Replace the key to restore lookups."),
     ),
     # -- indicator handling -------------------------------------------------
     "invalid_indicator": ReasonExplanation(
@@ -119,8 +115,7 @@ REASON_EXPLANATIONS: dict[str, ReasonExplanation] = {
     "provider_connection_failed": ReasonExplanation(
         label="Provider unreachable",
         detail=(
-            "A connection to the provider could not be established. Check network access "
-            "and retry."
+            "A connection to the provider could not be established. Check network access and retry."
         ),
         retryable=True,
     ),
@@ -188,9 +183,7 @@ REASON_EXPLANATIONS: dict[str, ReasonExplanation] = {
     ),
     "tls_failure": ReasonExplanation(
         label="Secure connection failed",
-        detail=(
-            "The encrypted connection to the provider could not be established or verified."
-        ),
+        detail=("The encrypted connection to the provider could not be established or verified."),
         retryable=True,
     ),
     # -- AI narrative -------------------------------------------------------

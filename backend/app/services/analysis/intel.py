@@ -818,9 +818,7 @@ def lookup_registration(domain: str, settings: Settings) -> dict[str, Any]:
     for event in payload.get("events") or []:
         if not isinstance(event, dict):
             continue
-        if event.get("eventAction") == "registration" and isinstance(
-            event.get("eventDate"), str
-        ):
+        if event.get("eventAction") == "registration" and isinstance(event.get("eventDate"), str):
             raw_date = event["eventDate"]
             try:
                 # RDAP publishes ISO 8601, e.g. "1997-09-15T04:00:00Z".
@@ -940,7 +938,5 @@ def collect_intelligence(parsed: Any, attachments: Any, settings: Settings) -> I
         result.registrations[candidate] = value
 
     for candidate in registrable[RDAP_MAX_LOOKUPS:]:
-        result.missing.append(
-            _missing(f"rdap:registrations:{candidate}", "lookup_limit_reached")
-        )
+        result.missing.append(_missing(f"rdap:registrations:{candidate}", "lookup_limit_reached"))
     return result

@@ -81,42 +81,93 @@ AUTH_UNVERIFIABLE_REASON = (
 # never dynamically updated. ponytail: the registrable-domain suffix list below
 # is a heuristic, not a public-suffix-list parser. A two-label mistake only
 # costs one brand-comparison signal, not a verdict.
-BRAND_TOKENS: frozenset[str] = frozenset(
-    domain.split(".", 1)[0] for domain in BRAND_DOMAINS
-)
+BRAND_TOKENS: frozenset[str] = frozenset(domain.split(".", 1)[0] for domain in BRAND_DOMAINS)
 BRAND_DOMAIN_BY_TOKEN: dict[str, str] = {
     domain.split(".", 1)[0]: domain for domain in BRAND_DOMAINS
 }
 
 SHORTENER_HOSTS: frozenset[str] = frozenset(
     {
-        "bit.ly", "t.co", "tinyurl.com", "goo.gl", "ow.ly", "is.gd", "buff.ly",
-        "cutt.ly", "rb.gy", "shorturl.at", "rebrand.ly", "tiny.cc", "lnkd.in",
+        "bit.ly",
+        "t.co",
+        "tinyurl.com",
+        "goo.gl",
+        "ow.ly",
+        "is.gd",
+        "buff.ly",
+        "cutt.ly",
+        "rb.gy",
+        "shorturl.at",
+        "rebrand.ly",
+        "tiny.cc",
+        "lnkd.in",
     }
 )
 
 CREDENTIAL_PATH_KEYWORDS: frozenset[str] = frozenset(
     {
-        "signin", "sign-in", "login", "log-in", "verify", "verification",
-        "account", "secure", "security", "update", "password", "credential",
-        "auth", "authenticate",
+        "signin",
+        "sign-in",
+        "login",
+        "log-in",
+        "verify",
+        "verification",
+        "account",
+        "secure",
+        "security",
+        "update",
+        "password",
+        "credential",
+        "auth",
+        "authenticate",
     }
 )
 
-MACRO_EXTENSIONS: frozenset[str] = frozenset(
-    {"docm", "xlsm", "pptm", "dotm", "xlam", "potm"}
-)
+MACRO_EXTENSIONS: frozenset[str] = frozenset({"docm", "xlsm", "pptm", "dotm", "xlam", "potm"})
 EXECUTABLE_EXTENSIONS: frozenset[str] = frozenset(
     {
-        "exe", "scr", "com", "pif", "bat", "cmd", "js", "jse", "vbs", "vbe",
-        "wsf", "wsh", "msi", "hta", "lnk", "iso", "img", "jar", "ps1", "reg",
+        "exe",
+        "scr",
+        "com",
+        "pif",
+        "bat",
+        "cmd",
+        "js",
+        "jse",
+        "vbs",
+        "vbe",
+        "wsf",
+        "wsh",
+        "msi",
+        "hta",
+        "lnk",
+        "iso",
+        "img",
+        "jar",
+        "ps1",
+        "reg",
         "cpl",
     }
 )
 DECOY_EXTENSIONS: frozenset[str] = frozenset(
     {
-        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "rtf", "jpg",
-        "jpeg", "png", "gif", "html", "htm", "csv", "zip",
+        "pdf",
+        "doc",
+        "docx",
+        "xls",
+        "xlsx",
+        "ppt",
+        "pptx",
+        "txt",
+        "rtf",
+        "jpg",
+        "jpeg",
+        "png",
+        "gif",
+        "html",
+        "htm",
+        "csv",
+        "zip",
     }
 )
 
@@ -126,9 +177,22 @@ LIST_MARKER_HEADERS: frozenset[str] = frozenset(
 
 _MULTI_PART_SUFFIXES: frozenset[str] = frozenset(
     {
-        "co.uk", "org.uk", "gov.uk", "ac.uk", "com.au", "net.au", "com.my",
-        "co.id", "com.sg", "com.hk", "co.jp", "co.za", "com.br", "com.mx",
-        "com.tr", "co.in",
+        "co.uk",
+        "org.uk",
+        "gov.uk",
+        "ac.uk",
+        "com.au",
+        "net.au",
+        "com.my",
+        "co.id",
+        "com.sg",
+        "com.hk",
+        "co.jp",
+        "co.za",
+        "com.br",
+        "com.mx",
+        "com.tr",
+        "co.in",
     }
 )
 
@@ -697,8 +761,7 @@ def attachment_risky_extension_signal(parsed: Any, attachments: Any) -> Signal |
                 severity=SEVERITY_HIGH,
                 contribution=SIGNAL_WEIGHTS["attachment_risky_extension"],
                 reason=(
-                    f"An attachment filename ends in .{final}, an executable or "
-                    "macro-enabled type."
+                    f"An attachment filename ends in .{final}, an executable or macro-enabled type."
                 ),
                 evaluated=True,
             )
@@ -817,9 +880,7 @@ def benign_domain_whitelisted_signal(parsed: Any, intelligence: Any = None) -> S
     if not isinstance(validation, list):
         return None
     hits = [
-        str(name)
-        for name in validation
-        if isinstance(name, str) and "whitelist" in name.lower()
+        str(name) for name in validation if isinstance(name, str) and "whitelist" in name.lower()
     ]
     if not hits:
         return None

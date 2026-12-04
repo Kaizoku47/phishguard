@@ -82,8 +82,12 @@ def evasive_phish() -> SimpleNamespace:
     return parsed(
         from_address="security@ms-account-verify.com",
         from_display_name="Microsoft Account Team",
-        links=[{"url": "https://ms-account-verify.com/signin?tenant=contoso",
-                "host": "ms-account-verify.com"}],
+        links=[
+            {
+                "url": "https://ms-account-verify.com/signin?tenant=contoso",
+                "host": "ms-account-verify.com",
+            }
+        ],
     )
 
 
@@ -115,9 +119,7 @@ def test_display_name_brand_mismatch_requires_brand_claim() -> None:
         from_address="security@microsoft.com",
         from_display_name="Microsoft Account Team",
     )
-    assert build_score_result(
-        evaluate_signals(matched, [])
-    ).risk_band == "low"
+    assert build_score_result(evaluate_signals(matched, [])).risk_band == "low"
     mismatched = parsed(
         from_address="security@ms-account-verify.com",
         from_display_name="Microsoft Account Team",
@@ -157,20 +159,11 @@ def test_ip_literal_and_shortener_links() -> None:
 
 def test_risky_attachment_extensions() -> None:
     macro = attachment_named("report.docm")
-    assert any(
-        s.id == "attachment_risky_extension"
-        for s in evaluate_signals(parsed(), macro)
-    )
+    assert any(s.id == "attachment_risky_extension" for s in evaluate_signals(parsed(), macro))
     disguised = attachment_named("invoice.pdf.exe")
-    assert any(
-        s.id == "attachment_risky_extension"
-        for s in evaluate_signals(parsed(), disguised)
-    )
+    assert any(s.id == "attachment_risky_extension" for s in evaluate_signals(parsed(), disguised))
     plain = attachment_named("invoice.pdf")
-    assert not any(
-        s.id == "attachment_risky_extension"
-        for s in evaluate_signals(parsed(), plain)
-    )
+    assert not any(s.id == "attachment_risky_extension" for s in evaluate_signals(parsed(), plain))
 
 
 def attachment_named(filename: str) -> list[SimpleNamespace]:
@@ -186,9 +179,7 @@ def attachment_named(filename: str) -> list[SimpleNamespace]:
 
 def test_benign_signal_cancels_false_positives() -> None:
     result = build_score_result(evaluate_signals(legitimate_newsletter(), []))
-    contributions = [
-        s["contribution"] for s in result.signals if s["evaluated"]
-    ]
+    contributions = [s["contribution"] for s in result.signals if s["evaluated"]]
     positive = sum(c for c in contributions if isinstance(c, int) and c > 0)
     negative = sum(c for c in contributions if isinstance(c, int) and c < 0)
     assert negative < 0, "the benign marker must subtract, not add"

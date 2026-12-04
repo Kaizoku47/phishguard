@@ -993,7 +993,10 @@ def test_rdap_uses_only_bootstrap_listed_hosts(monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_rdap_rejects_tlds_absent_from_the_bootstrap(monkeypatch: pytest.MonkeyPatch) -> None:
-    intel._RDAP_BOOTSTRAP = (__import__("time").monotonic(), {"com": "https://rdap.example.test/v1"})
+    intel._RDAP_BOOTSTRAP = (
+        __import__("time").monotonic(),
+        {"com": "https://rdap.example.test/v1"},
+    )
     connection = FakeConnection(http_response(200, {"events": []}))
     patch_network(monkeypatch, connection)
 
@@ -1004,7 +1007,10 @@ def test_rdap_rejects_tlds_absent_from_the_bootstrap(monkeypatch: pytest.MonkeyP
 
 
 def test_registration_missing_when_event_absent(monkeypatch: pytest.MonkeyPatch) -> None:
-    intel._RDAP_BOOTSTRAP = (__import__("time").monotonic(), {"com": "https://rdap.example.test/v1"})
+    intel._RDAP_BOOTSTRAP = (
+        __import__("time").monotonic(),
+        {"com": "https://rdap.example.test/v1"},
+    )
     connection = FakeConnection(http_response(200, {"events": [{"eventAction": "expiration"}]}))
     patch_network(monkeypatch, connection, extra_hosts={"rdap.example.test"})
 

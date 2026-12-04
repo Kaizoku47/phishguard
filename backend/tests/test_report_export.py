@@ -327,9 +327,7 @@ def test_pdf_handles_long_url_unicode_and_many_rows() -> None:
 
 
 def test_pdf_renders_multiple_pages() -> None:
-    links = [
-        {"url": f"https://example.test/{i}", "host": "example.test"} for i in range(40)
-    ]
+    links = [{"url": f"https://example.test/{i}", "host": "example.test"} for i in range(40)]
     snapshot = make_snapshot(links=links)
     data = render_report_pdf(snapshot)
     assert data.count(b"/Type /Page") > 2
@@ -383,9 +381,7 @@ def make_client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     return factory
 
 
-def test_pdf_endpoint_returns_safe_download(
-    make_client, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_pdf_endpoint_returns_safe_download(make_client, monkeypatch: pytest.MonkeyPatch) -> None:
     async def fake_snapshot(email_id: UUID, session_factory: Any, settings: Settings):
         return make_snapshot(uuid=str(email_id))
 
@@ -438,11 +434,7 @@ def test_pdf_has_accurate_two_pass_page_numbering(tmp_path: Path) -> None:
         text=True,
         check=True,
     ).stdout
-    pages = [
-        line.strip()
-        for line in text.splitlines()
-        if "Page " in line and " of " in line
-    ]
+    pages = [line.strip() for line in text.splitlines() if "Page " in line and " of " in line]
     total = pages[0].rsplit(" ", 1)[-1]
     assert len(pages) >= 2
     assert f"Page 1 of {total}" in pages[0]
@@ -485,7 +477,7 @@ def test_footer_regions_are_non_overlapping_and_layout_is_stable() -> None:
 
     regions = _footer_regions(A4[0])
     for i, a in enumerate(regions):
-        for b in regions[i + 1:]:
+        for b in regions[i + 1 :]:
             assert not _regions_overlap(a, b), (a, b)
 
     c = canvas.Canvas(BytesIO())
@@ -504,6 +496,7 @@ def test_footer_on_every_page_single_and_multi_page(tmp_path: Path) -> None:
     # Single-page canvas uses the same fixed footer grid.
     single_buf = BytesIO()
     from app.services.report.pdf import NumberedCanvas, _page_decorator
+
     single = NumberedCanvas(single_buf, pagesize=A4)
     snapshot = make_snapshot()
     _page_decorator(snapshot)(single, SimpleNamespace(page=1))
@@ -530,4 +523,3 @@ def test_footer_on_every_page_single_and_multi_page(tmp_path: Path) -> None:
     for index, page in enumerate(pages, start=1):
         assert "Generated" in page
         assert f"Page {index} of {total}" in page
-
