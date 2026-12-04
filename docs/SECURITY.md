@@ -1,9 +1,14 @@
 # PHISHGUARD Security Model
 
-> **Status: requirements, not controls in place.** No application code exists
-> yet, so none of these controls is implemented or verified. This document is the
-> review bar: implementation must satisfy it, and a change that breaks it does
-> not ship without an explicit decision recorded here.
+> **Status: implemented and verified through Milestone 2.3.9, with the caveats
+> below.** Application code exists. This document remains the review bar: a
+> change that breaks a control does not ship without an explicit decision.
+> Authoritative design: `PHISHGUARD-Milestone-2.3-Architecture-Design-Revision-5.2.2.md`.
+> This file's original Redis/worker-era wording is historical where it conflicts
+> with Revision 5.2.2 §3.3: the deployed model is one process and one worker.
+> Production TLS, HSTS at the termination layer and enforcing CSP are not
+> implemented here and remain deployment responsibilities. Application container
+> images and image scanning are deferred.
 
 ## Contents
 
@@ -43,8 +48,30 @@
 |---|---|
 | The phishing author | Full control of the message: headers, bodies, links, attachment names and bytes, and any text designed to look like instructions to an LLM |
 | A malicious or compromised intel provider | Arbitrary response bodies, including oversized, malformed or instruction-bearing content |
-| A curious or malicious authenticated user | Can upload crafted messages; cannot be trusted with other users' evidence |
+| A local operator or process with host access | Can upload crafted messages and read local evidence; operating-system access control is the boundary |
 | An opportunist on the network | Can reach any endpoint the platform exposes |
+
+**Application authentication boundary.** PHISHGUARD is a locally operated,
+single-user application. It has no login, registration, identity provider or
+application bearer token. The backend binds to `127.0.0.1` by default. Removing
+application authentication is safe only for this trusted local deployment. A
+LAN, public network or reverse-proxy deployment is outside the default security
+model and needs a separate review with appropriate access controls. Local users
+are responsible for operating-system access control and host protection.
+
+**Local request guard.** The API does not rely on CORS response headers for
+request rejection. A central guard validates the real `Host` header against the
+configured backend port and explicit loopback authorities: `127.0.0.1`,
+`localhost` and `[::1]`. Forwarded-host headers are ignored. For state-changing
+methods (`POST`, `PUT`, `PATCH`, `DELETE`), a browser `Origin` is accepted only
+when it exactly matches an explicit PHISHGUARD frontend origin from
+`PHISHGUARD_CORS_ORIGINS`. `Origin: null`, malformed origins, unexpected schemes
+or ports, and subdomains are rejected with a fixed 403 body. Origin parsing
+rejects any whitespace (leading, trailing or embedded) and any duplicate Origin
+header. Requests without an `Origin` remain supported for local non-browser
+clients after Host validation.
+This blocks ordinary cross-origin state changes and DNS-rebinding requests
+without introducing authentication.
 
 **Abuse of the platform itself.** PHISHGUARD parses hostile input and makes
 outbound requests. Those are the two properties an attacker will try to turn
@@ -123,13 +150,16 @@ Guard requirements:
 
 - No credential, token or key is committed to the repository. `.env` is ignored;
   `.env.example` contains placeholders only and no value that could ever work.
-- In CI, secrets live in GitHub encrypted secrets, are scoped to the jobs that
-  need them, and are never exposed to pull-request runs from forks.
+- CI deliberately uses synthetic, non-production literals and forbids workflow
+  references to repository secrets. GitHub encrypted secrets are not required by
+  the current workflow; a deployment workflow, if added later, must scope them
+  and keep them out of fork pull-request runs.
 - Application secrets arrive through the environment. Configuration objects
   load them once and never print them.
 - A redaction filter sits in front of the logging pipeline and masks known
   credential patterns, including provider keys and authorization headers.
-- Comparison of secrets, where it happens at all, uses constant-time comparison.
+- No application-level secret comparison exists after the 2026-11-27 local-use
+  change; provider keys are attached only to their own provider requests.
 - Rotation: every credential must be replaceable by changing one environment
   value and restarting a service. Anything that would require a code change to
   rotate is a defect.
@@ -149,7 +179,7 @@ Log **identifiers and outcomes**, not evidence.
 |---|---|
 | Message and run identifiers | Raw message bodies |
 | Module names, timings, counts of findings | Attachment contents |
-| Provider name, target host, status, latency | Provider API keys, bearer tokens |
+| Provider name, target host, status, latency | Provider API keys |
 | Error classes and short messages | Full request headers containing credentials |
 
 Rules:
@@ -202,15 +232,46 @@ The agent is treated as a potentially manipulable component with no trust.
 
 ## 10. Data protection and retention
 
-- Evidence retention period is **undecided**; see the open questions in
-  [ARCHITECTURE.md](ARCHITECTURE.md#11-open-questions). Until it is decided, the
-  default is to keep only what the analysis needs.
-- Raw messages may contain personal data. They are stored in the database and on
-  disk, not in logs, and not in crash reports.
-- A deletion path must exist before this is used on real evidence: given a
-  message identifier, remove the raw bytes, derived artefacts and caches.
-- Database access is least privilege: one application user with the rights the
-  application needs, no superuser, no public network exposure.
+Original `.eml` bytes and their metadata live in **two separate stores**:
+
+- **Original evidence:** raw RFC 822 bytes are streamed to a local filesystem
+  directory (`PHISHGUARD_EVIDENCE_ROOT`) outside the project tree and outside
+  any served directory. Paths are derived from a generated UUID, never from a
+  client filename. Directories are `0700` and files are `0600`. A SHA-256 is
+  computed incrementally while streaming and independently re-read before the
+  file is published. Only the evidence store writes, reads, verifies and
+  deletes these files.
+- **Database evidence:** five tables only. `email_evidence` holds the opaque
+  storage id, digest, size and lifecycle state; `parsed_emails` and
+  `email_attachments` hold derived metadata; `audit_events` is the retained
+  security trail; `analysis_results` holds one current deterministic result
+  plus the supplementary AI narrative. Raw bodies and attachment bytes are
+  never stored in PostgreSQL or exposed by an endpoint.
+
+**The filesystem and the database are not one atomic transaction.** Ingestion
+publishes the file first, then commits the evidence row; parse results are
+committed in a second transaction. A definite TX-1 failure or an uncertain
+commit outcome **retains** the published file. Orphan files are reported by
+`check_evidence.py` and are never auto-deleted. An integrity mismatch records
+`integrity_failure`, marks the row `parse_failed` and never silently replaces
+the bytes. Recovery reconciles the database against the filesystem.
+
+**Deletion is explicit and tombstone-first.** `DELETE /api/v1/emails/{id}`
+locks the evidence row, removes parsed rows and the analysis result inside a
+transaction, sets `status='deleted'`, clears the original filename and content
+type, and inserts a retained `deleted` audit event with the counts actually
+removed. Only **after that transaction commits** is the filesystem file
+unlinked. Database deletion alone does not remove filesystem evidence; the
+unlink is driven by a row already marked deleted. If the unlink fails, the
+response reports `pending_cleanup=true` and the startup cleanup retries it.
+
+**No automatic expiry.** Revision 5.2.2 decision D-3 forbids timers, cron,
+age-based cleanup and a retention column. Evidence remains until explicitly
+deleted; a retention period is an owner decision (OD-1) and no period is
+claimed here. Raw messages may contain personal data, so the delete endpoint
+and the retained audit trail are the operational controls. Database access is
+least privilege: one application user with only the rights it needs, no
+superuser and no public network exposure.
 
 ## 11. CI/CD and supply chain
 
@@ -221,10 +282,17 @@ The agent is treated as a potentially manipulable component with no trust.
 - Third-party actions are pinned to full commit SHAs, with the human-readable
   version in a comment. A hygiene check in CI enforces the pin.
 - Secret scanning runs on every push and pull request.
-- Dependency auditing is added per ecosystem as soon as that ecosystem has a
-  manifest. Container scanning is added when the first Dockerfile exists.
-- Dependabot is enabled for ecosystems that actually have manifests in the
-  repository.
+- Dependency auditing is active where manifests exist. Backend CI runs
+  `pip-audit` on the exact installed closure; `npm audit` is defined in the
+  frontend CI job and is blocked only by frontend Git delivery (F-02).
+  `pip-audit` skips the local `phishguard-backend` distribution because it is
+  not published on PyPI; the third-party closure only is audited.
+- Container scanning is not implemented. No application Dockerfile exists;
+  `docker-compose.yml` provides only the local PostgreSQL service. Container
+  hardening and scanning are deferred under Revision 5.2.2 §16.9.
+- Dependabot is enabled for GitHub Actions, pip, npm and the committed Docker
+  Compose manifest. The npm entry reports an explicit warning until the frontend
+  is delivered through Git (F-02); it does not claim frontend acceptance.
 
 ## 12. Container hardening
 

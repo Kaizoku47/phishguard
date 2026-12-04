@@ -103,11 +103,6 @@ _SECRET_PLACEHOLDERS = frozenset(
     }
 )
 
-# Synthetic token used only inside the test environment. Production startup
-# refuses it through a model validator, so a copied test configuration cannot
-# reach a real deployment.
-SYNTHETIC_TEST_TOKEN = "test-only-synthetic-token-never-use-outside-tests-0001"  # noqa: S105
-
 
 class Settings(BaseSettings):
     """Typed view of the process environment."""
@@ -199,6 +194,9 @@ class Settings(BaseSettings):
     intel_max_response_bytes: Annotated[int, Field(ge=1024, le=10 * 1024 * 1024)] = Field(
         default=1024 * 1024, validation_alias="PHISHGUARD_INTEL_MAX_RESPONSE_BYTES"
     )
+    # RDAP needs no API key, so it has its own switch: an operator can keep the
+    # deterministic path fully offline without also removing the OTX key.
+    rdap_enabled: bool = Field(default=True, validation_alias="PHISHGUARD_RDAP_ENABLED")
 
     @field_validator("otx_api_key")
     @classmethod
@@ -351,35 +349,6 @@ class Settings(BaseSettings):
         description="Async URL for the integration test database. Never logged.",
     )
 
-    # -- Secrets ------------------------------------------------------------
-    api_token: SecretStr = Field(
-        default_factory=lambda: SecretStr(SYNTHETIC_TEST_TOKEN),
-        validation_alias="PHISHGUARD_API_TOKEN",
-        min_length=32,
-        description="Static bearer token for the API. Generate with secrets.token_urlsafe(48).",
-    )
-
-    @field_validator("api_token")
-    @classmethod
-    def _reject_placeholder_token(cls, value: SecretStr) -> SecretStr:
-        if value.get_secret_value().strip() in _SECRET_PLACEHOLDERS:
-            raise ValueError("api_token is still a placeholder value")
-        return value
-
-    secret_key: SecretStr = Field(
-        ...,
-        validation_alias="PHISHGUARD_SECRET_KEY",
-        min_length=16,
-        description="Application signing secret. Generate with: openssl rand -hex 32",
-    )
-
-    @field_validator("secret_key")
-    @classmethod
-    def _reject_placeholder_secret(cls, value: SecretStr) -> SecretStr:
-        if value.get_secret_value().strip() in _SECRET_PLACEHOLDERS:
-            raise ValueError("secret_key is still a placeholder value")
-        return value
-
     @field_validator("cors_origins")
     @classmethod
     def _validate_cors_origins(cls, origins: list[str]) -> list[str]:
@@ -398,6 +367,25 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
+    def _production_requires_explicit_https_cors(self) -> Settings:
+        """A deployed SPA is a separate origin and needs an explicit HTTPS entry.
+
+        An empty list installs no CORS middleware at all, which is safe locally
+        but leaves a production frontend unable to call the API. HTTP origins
+        would create mixed content behind the required TLS terminator.
+        """
+        if self.environment != "production":
+            return self
+        if not self.cors_origins:
+            raise ValueError(
+                "PHISHGUARD_CORS_ORIGINS must list the explicit production frontend origin"
+            )
+        for origin in self.cors_origins:
+            if urlparse(origin).scheme != "https":
+                raise ValueError(f"production CORS origin must use https: {origin!r}")
+        return self
+
+    @model_validator(mode="after")
     def _reject_placeholder_password(self) -> Settings:
         """Refuse to run against a database with a template password.
 
@@ -413,12 +401,6 @@ class Settings(BaseSettings):
                 "postgres_password is still a placeholder value; "
                 "generate one with: openssl rand -hex 24"
             )
-        return self
-
-    @model_validator(mode="after")
-    def _api_token_required_outside_test(self) -> Settings:
-        if self.environment != "test" and self.api_token.get_secret_value() == SYNTHETIC_TEST_TOKEN:
-            raise ValueError("PHISHGUARD_API_TOKEN is required outside the test environment")
         return self
 
     @model_validator(mode="after")

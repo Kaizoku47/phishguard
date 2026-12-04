@@ -1,4 +1,4 @@
-"""Integration tests for Milestone 2.3.4 authenticated ingestion and deletion.
+"""Integration tests for Milestone 2.3.4 local ingestion and deletion.
 
 These tests use only the isolated PHISHGUARD test database on 127.0.0.1:5434.
 They never touch native PostgreSQL 5432, the other container on 5433, Redis,
@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from app.core.config import SYNTHETIC_TEST_TOKEN, Settings, get_settings
+from app.core.config import Settings, get_settings
 from app.db.session import create_engine, create_session_factory, dispose_engine
 from app.db.target import validate_test_target
 from app.main import create_app
@@ -23,7 +23,6 @@ from app.models.email_evidence import STATUS_PARSE_FAILED
 from app.services.evidence import EvidenceStore
 from app.services.ingestion import run_startup_recovery
 from fastapi.testclient import TestClient
-from pydantic import SecretStr
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -37,7 +36,6 @@ def _settings(tmp_path: Path) -> Settings:
     root = tmp_path / "evidence"
     return base.model_copy(
         update={
-            "api_token": SecretStr(SYNTHETIC_TEST_TOKEN),
             "evidence_root": root,
             "database_url": base.database_url_test,
             "postgres_db": base.postgres_test_db,
@@ -82,10 +80,7 @@ def api_client(api_settings: Settings, monkeypatch: pytest.MonkeyPatch):
 
 
 def _headers() -> dict[str, str]:
-    return {
-        "Authorization": f"Bearer {SYNTHETIC_TEST_TOKEN}",
-        "Content-Type": "message/rfc822",
-    }
+    return {"Content-Type": "message/rfc822"}
 
 
 async def _scalar(api_settings: Settings, statement: Any) -> Any:

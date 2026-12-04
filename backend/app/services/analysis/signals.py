@@ -8,11 +8,13 @@ authentication headers.
 
 from __future__ import annotations
 
+import ipaddress
+import re
 from dataclasses import dataclass
 from email.utils import parseaddr
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from app.services.analysis.score import SIGNAL_WEIGHTS
 
@@ -74,6 +76,226 @@ AUTH_UNVERIFIABLE_REASON = (
     "PHISHGUARD has no trusted receiving infrastructure, so no SPF, DKIM or "
     "DMARC outcome can be established. This is not an authentication verdict."
 )
+
+# Tier 1 heuristic lists. Fixed like the rest of this module: never downloaded,
+# never dynamically updated. ponytail: the registrable-domain suffix list below
+# is a heuristic, not a public-suffix-list parser. A two-label mistake only
+# costs one brand-comparison signal, not a verdict.
+BRAND_TOKENS: frozenset[str] = frozenset(domain.split(".", 1)[0] for domain in BRAND_DOMAINS)
+BRAND_DOMAIN_BY_TOKEN: dict[str, str] = {
+    domain.split(".", 1)[0]: domain for domain in BRAND_DOMAINS
+}
+
+SHORTENER_HOSTS: frozenset[str] = frozenset(
+    {
+        "bit.ly",
+        "t.co",
+        "tinyurl.com",
+        "goo.gl",
+        "ow.ly",
+        "is.gd",
+        "buff.ly",
+        "cutt.ly",
+        "rb.gy",
+        "shorturl.at",
+        "rebrand.ly",
+        "tiny.cc",
+        "lnkd.in",
+    }
+)
+
+CREDENTIAL_PATH_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "signin",
+        "sign-in",
+        "login",
+        "log-in",
+        "verify",
+        "verification",
+        "account",
+        "secure",
+        "security",
+        "update",
+        "password",
+        "credential",
+        "auth",
+        "authenticate",
+    }
+)
+
+MACRO_EXTENSIONS: frozenset[str] = frozenset({"docm", "xlsm", "pptm", "dotm", "xlam", "potm"})
+EXECUTABLE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        "exe",
+        "scr",
+        "com",
+        "pif",
+        "bat",
+        "cmd",
+        "js",
+        "jse",
+        "vbs",
+        "vbe",
+        "wsf",
+        "wsh",
+        "msi",
+        "hta",
+        "lnk",
+        "iso",
+        "img",
+        "jar",
+        "ps1",
+        "reg",
+        "cpl",
+    }
+)
+DECOY_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        "pdf",
+        "doc",
+        "docx",
+        "xls",
+        "xlsx",
+        "ppt",
+        "pptx",
+        "txt",
+        "rtf",
+        "jpg",
+        "jpeg",
+        "png",
+        "gif",
+        "html",
+        "htm",
+        "csv",
+        "zip",
+    }
+)
+
+LIST_MARKER_HEADERS: frozenset[str] = frozenset(
+    {"list-unsubscribe", "list-unsubscribe-post", "list-id"}
+)
+
+_MULTI_PART_SUFFIXES: frozenset[str] = frozenset(
+    {
+        "co.uk",
+        "org.uk",
+        "gov.uk",
+        "ac.uk",
+        "com.au",
+        "net.au",
+        "com.my",
+        "co.id",
+        "com.sg",
+        "com.hk",
+        "co.jp",
+        "co.za",
+        "com.br",
+        "com.mx",
+        "com.tr",
+        "co.in",
+    }
+)
+
+
+def registrable_domain(host: str | None) -> str:
+    """Best-effort registrable domain: last two labels, or three for known
+    multi-part suffixes. ponytail: heuristic, not a public-suffix-list parser;
+    an exotic suffix only costs a brand comparison, never a verdict."""
+    normalized = normalize_domain(host)
+    if normalized.count(".") < 1:
+        return normalized
+    labels = normalized.split(".")
+    if len(labels) >= 3 and ".".join(labels[-2:]) in _MULTI_PART_SUFFIXES:
+        return ".".join(labels[-3:])
+    return ".".join(labels[-2:])
+
+
+def _brand_claims(text: str | None) -> set[str]:
+    """Brand tokens a piece of text claims. Word-bounded, never substring."""
+    if not text:
+        return set()
+    lowered = text.lower()
+    claims: set[str] = set()
+    for token in BRAND_TOKENS:
+        if re.search(rf"(?<![a-z0-9]){re.escape(token)}(?![a-z0-9])", lowered):
+            claims.add(token)
+    return claims
+
+
+def _host_of(url: str) -> str:
+    try:
+        hostname = urlsplit(url).hostname
+    except ValueError:
+        return ""
+    return normalize_domain(hostname)
+
+
+class _AnchorCollector(HTMLParser):
+    """Collect (visible text, href) pairs from <a> tags. Bounded, no rendering."""
+
+    MAX_ANCHORS = 200
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.pairs: list[tuple[str, str]] = []
+        self._href: str | None = None
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() != "a" or len(self.pairs) >= self.MAX_ANCHORS:
+            return
+        href = ""
+        for name, value in attrs:
+            if name.lower() == "href" and value:
+                href = value.strip()
+                break
+        self._href = href
+        self._parts = []
+
+    def handle_data(self, data: str) -> None:
+        if self._href is not None:
+            self._parts.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() != "a" or self._href is None:
+            return
+        text = " ".join("".join(self._parts).split())
+        if self._href:
+            self.pairs.append((text, self._href))
+        self._href = None
+        self._parts = []
+
+
+def _anchors(html: str | None) -> list[tuple[str, str]]:
+    if not isinstance(html, str) or not html:
+        return []
+    collector = _AnchorCollector()
+    try:
+        collector.feed(html)
+        collector.close()
+    except Exception:
+        return []
+    return collector.pairs
+
+
+def _path_keywords(url: str) -> bool:
+    """Credential-shaped words in the URL path. Bounded work, no network."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    if parts.scheme.lower() not in {"http", "https"}:
+        return False
+    path = parts.path.lower()
+    segments = {segment for segment in re.split(r"[/_\-]", path) if segment}
+    return bool(CREDENTIAL_PATH_KEYWORDS & segments)
+
+
+def _filename_extensions(filename: str | None) -> list[str]:
+    name = (filename or "").strip().lower()
+    if not name or "." not in name:
+        return []
+    return name.split(".")[-2:]
 
 
 @dataclass(frozen=True, slots=True)
@@ -394,6 +616,307 @@ def missing_date_signal(parsed: Any, attachments: Any = None) -> Signal | None:
     )
 
 
+def display_name_brand_mismatch_signal(parsed: Any, attachments: Any = None) -> Signal | None:
+    """The display name claims a brand the sender domain does not belong to.
+
+    Both values are sender-claimed, so this reports an inconsistency in what the
+    message claims about itself, not proof of impersonation.
+    """
+    claims = _brand_claims(_get(parsed, "from_display_name"))
+    if not claims:
+        return None
+    sender_domain = registrable_domain(domain_from_address(_get(parsed, "from_address")))
+    if not sender_domain:
+        return None
+    expected = {BRAND_DOMAIN_BY_TOKEN[token] for token in claims}
+    if sender_domain in expected:
+        return None
+    claimed = ", ".join(sorted(claims))
+    return Signal(
+        id="display_name_brand_mismatch",
+        severity=SEVERITY_HIGH,
+        contribution=SIGNAL_WEIGHTS["display_name_brand_mismatch"],
+        reason=(
+            f"The display name claims the brand {claimed} while the sender-claimed From "
+            f"domain is {sender_domain}. Both values come from the message itself, so this "
+            "is an inconsistency in its claims, not proof of impersonation."
+        ),
+        evaluated=True,
+    )
+
+
+def anchor_text_brand_mismatch_signal(parsed: Any, attachments: Any = None) -> Signal | None:
+    """Visible link text names a brand that the href does not resolve to."""
+    for text, href in _anchors(_get(parsed, "html_body")):
+        claims = _brand_claims(text)
+        if not claims:
+            continue
+        host = registrable_domain(_host_of(href))
+        if not host:
+            continue
+        if host in {BRAND_DOMAIN_BY_TOKEN[token] for token in claims}:
+            continue
+        return Signal(
+            id="anchor_text_brand_mismatch",
+            severity=SEVERITY_HIGH,
+            contribution=SIGNAL_WEIGHTS["anchor_text_brand_mismatch"],
+            reason=(
+                "Link text claims the brand "
+                f"{', '.join(sorted(claims))} but the link target is {host}. "
+                "The displayed label and the destination disagree."
+            ),
+            evaluated=True,
+        )
+    return None
+
+
+def url_credential_path_signal(parsed: Any, attachments: Any = None) -> Signal | None:
+    """A link path names a credential action on a host that is not the brand."""
+    for url in _link_urls(parsed):
+        if not _path_keywords(url):
+            continue
+        host = registrable_domain(_host_of(url))
+        if not host or host in BRAND_DOMAINS:
+            continue
+        return Signal(
+            id="url_credential_path",
+            severity=SEVERITY_HIGH,
+            contribution=SIGNAL_WEIGHTS["url_credential_path"],
+            reason=(
+                f"A body link path names a credential action on {host}, which is not a "
+                "listed brand domain. This is a lure pattern, not proof of intent."
+            ),
+            evaluated=True,
+        )
+    return None
+
+
+def url_ip_literal_signal(parsed: Any, attachments: Any = None) -> Signal | None:
+    """A body link points at a bare IP address instead of a domain name."""
+    for host in _link_hosts(parsed):
+        candidate = host.strip("[]").split("%", 1)[0]
+        try:
+            ipaddress.ip_address(candidate)
+        except ValueError:
+            continue
+        return Signal(
+            id="url_ip_literal",
+            severity=SEVERITY_HIGH,
+            contribution=SIGNAL_WEIGHTS["url_ip_literal"],
+            reason="A body link points at a bare IP address instead of a domain name.",
+            evaluated=True,
+        )
+    return None
+
+
+def deceptive_domain_keyword_signal(parsed: Any, attachments: Any = None) -> Signal | None:
+    """The sender domain is built from credential words it has no claim to."""
+    sender_domain = registrable_domain(domain_from_address(_get(parsed, "from_address")))
+    if not sender_domain or sender_domain in BRAND_DOMAINS:
+        return None
+    labels = {label for label in re.split(r"[-.]", sender_domain) if label}
+    matched = CREDENTIAL_PATH_KEYWORDS & labels
+    if not matched:
+        return None
+    return Signal(
+        id="deceptive_domain_keyword",
+        severity=SEVERITY_MEDIUM,
+        contribution=SIGNAL_WEIGHTS["deceptive_domain_keyword"],
+        reason=(
+            f"The sender-claimed domain {sender_domain} is built from credential wording "
+            f"({', '.join(sorted(matched))}), a common impersonation pattern. The domain is "
+            "sender-claimed, not verified."
+        ),
+        evaluated=True,
+    )
+
+
+def url_shortener_signal(parsed: Any, attachments: Any = None) -> Signal | None:
+    """A body link uses a URL shortener, hiding its destination."""
+    for host in _link_hosts(parsed):
+        if registrable_domain(host) in SHORTENER_HOSTS:
+            return Signal(
+                id="url_shortener",
+                severity=SEVERITY_MEDIUM,
+                contribution=SIGNAL_WEIGHTS["url_shortener"],
+                reason=(
+                    "A body link uses a known URL-shortening host, so the final destination "
+                    "is not visible in the message."
+                ),
+                evaluated=True,
+            )
+    return None
+
+
+def attachment_risky_extension_signal(parsed: Any, attachments: Any) -> Signal | None:
+    """An attachment name is executable, macro-enabled, or double-extensioned."""
+    for item in attachments or []:
+        extensions = _filename_extensions(_get(item, "filename"))
+        if not extensions:
+            continue
+        final = extensions[-1]
+        if final in EXECUTABLE_EXTENSIONS or final in MACRO_EXTENSIONS:
+            return Signal(
+                id="attachment_risky_extension",
+                severity=SEVERITY_HIGH,
+                contribution=SIGNAL_WEIGHTS["attachment_risky_extension"],
+                reason=(
+                    f"An attachment filename ends in .{final}, an executable or macro-enabled type."
+                ),
+                evaluated=True,
+            )
+        if len(extensions) == 2 and extensions[0] in DECOY_EXTENSIONS:
+            return Signal(
+                id="attachment_risky_extension",
+                severity=SEVERITY_HIGH,
+                contribution=SIGNAL_WEIGHTS["attachment_risky_extension"],
+                reason=(
+                    f"An attachment filename uses a double extension "
+                    f"(.{extensions[0]}.{final}) that disguises a .{extensions[0]} file "
+                    f"as .{final}."
+                ),
+                evaluated=True,
+            )
+    return None
+
+
+def benign_list_unsubscribe_signal(parsed: Any, attachments: Any = None) -> Signal | None:
+    """A mailing-list header is present. Benign context; cancels false positives."""
+    headers = _get(parsed, "headers") or {}
+    if not isinstance(headers, dict):
+        return None
+    present = {str(key).lower() for key in headers}
+    matched = LIST_MARKER_HEADERS & present
+    if not matched:
+        return None
+    return Signal(
+        id="benign_list_unsubscribe",
+        severity=SEVERITY_NONE,
+        contribution=SIGNAL_WEIGHTS["benign_list_unsubscribe"],
+        reason=(
+            f"The message carries the standard bulk-mail marker "
+            f"{', '.join(sorted(matched))}. This is context that reduces risk; it is not "
+            "proof of legitimacy."
+        ),
+        evaluated=True,
+    )
+
+
+def url_reputation_signal(parsed: Any, intelligence: Any = None) -> Signal | None:
+    """A body URL is recorded in active threat-intelligence pulses."""
+    entries = _get(intelligence, "urls") or {}
+    if not isinstance(entries, dict):
+        return None
+    for indicator, entry in entries.items():
+        if not isinstance(entry, dict):
+            continue
+        count = entry.get("pulse_count")
+        if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+            shown = unquote(str(indicator))[:120]
+            return Signal(
+                id="url_reputation_hit",
+                severity=SEVERITY_HIGH,
+                contribution=SIGNAL_WEIGHTS["url_reputation_hit"],
+                reason=(
+                    f"The link {shown} appears in {count} threat-intelligence pulse(s). "
+                    "This is provider evidence about the link itself, not a heuristic."
+                ),
+                evaluated=True,
+            )
+    return None
+
+
+def newly_registered_domain_signal(parsed: Any, intelligence: Any = None) -> Signal | None:
+    """The sender's registrable domain was registered very recently."""
+    registrations = _get(intelligence, "registrations") or {}
+    if not isinstance(registrations, dict):
+        return None
+    sender = registrable_domain(domain_from_address(_get(parsed, "from_address")))
+    if not sender:
+        return None
+    entry = registrations.get(sender)
+    if not isinstance(entry, dict):
+        return None
+    age_days = entry.get("age_days")
+    if not isinstance(age_days, int) or isinstance(age_days, bool):
+        return None
+    if age_days <= 30:
+        return Signal(
+            id="newly_registered_domain",
+            severity=SEVERITY_HIGH,
+            contribution=SIGNAL_WEIGHTS["newly_registered_domain"],
+            reason=(
+                f"The sender domain {sender} was registered {age_days} day(s) ago. "
+                "Registration age comes from public registry data, not from the message."
+            ),
+            evaluated=True,
+        )
+    if age_days <= 90:
+        return Signal(
+            id="recently_registered_domain",
+            severity=SEVERITY_MEDIUM,
+            contribution=SIGNAL_WEIGHTS["recently_registered_domain"],
+            reason=(
+                f"The sender domain {sender} was registered {age_days} days ago. "
+                "Registration age comes from public registry data, not from the message."
+            ),
+            evaluated=True,
+        )
+    return None
+
+
+def benign_domain_whitelisted_signal(parsed: Any, intelligence: Any = None) -> Signal | None:
+    """The sender domain is listed as a whitelisted/popular domain by the provider."""
+    domains = _get(intelligence, "domains") or {}
+    if not isinstance(domains, dict):
+        return None
+    sender = registrable_domain(domain_from_address(_get(parsed, "from_address")))
+    if not sender:
+        return None
+    entry = domains.get(sender)
+    if not isinstance(entry, dict):
+        return None
+    validation = entry.get("validation")
+    if not isinstance(validation, list):
+        return None
+    hits = [
+        str(name) for name in validation if isinstance(name, str) and "whitelist" in name.lower()
+    ]
+    if not hits:
+        return None
+    return Signal(
+        id="benign_domain_whitelisted",
+        severity=SEVERITY_NONE,
+        contribution=SIGNAL_WEIGHTS["benign_domain_whitelisted"],
+        reason=(
+            f"The sender domain {sender} is listed by the provider as "
+            f"{', '.join(sorted(set(hits))[:2])}. External corroboration lowers risk; "
+            "it is not proof of legitimacy."
+        ),
+        evaluated=True,
+    )
+
+
+# Evidence-backed signals. They read collected provider data, so they run after
+# intelligence collection and before scoring. A failed lookup leaves the entry
+# absent, which means no contribution at all.
+INTELLIGENCE_SIGNAL_FUNCTIONS = (
+    url_reputation_signal,
+    newly_registered_domain_signal,
+    benign_domain_whitelisted_signal,
+)
+
+
+def evaluate_intelligence_signals(parsed: Any, intelligence: Any) -> list[Signal]:
+    """Evaluate provider-evidence signals in deterministic order."""
+    signals: list[Signal] = []
+    for function in INTELLIGENCE_SIGNAL_FUNCTIONS:
+        signal = function(parsed, intelligence)
+        if signal is not None:
+            signals.append(signal)
+    return signals
+
+
 # Ordered like the architecture's signal table. Evaluation order is deterministic.
 SIGNAL_FUNCTIONS = (
     reply_to_mismatch_signal,
@@ -408,6 +931,14 @@ SIGNAL_FUNCTIONS = (
     html_form_count_signal,
     suspicious_tld_signal,
     missing_date_signal,
+    display_name_brand_mismatch_signal,
+    anchor_text_brand_mismatch_signal,
+    url_credential_path_signal,
+    url_ip_literal_signal,
+    deceptive_domain_keyword_signal,
+    url_shortener_signal,
+    attachment_risky_extension_signal,
+    benign_list_unsubscribe_signal,
 )
 
 

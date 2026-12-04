@@ -197,3 +197,8 @@ $RECYCLE.BIN/
 .opencode/tools/
 .opencode/hooks/
 .opencode/mcp-configs/
+
+# --- Local analysis artifacts -------------------------------------------------
+.ua/
+graphify-out/
+PHISHGUARD-*-Code-Review.diff

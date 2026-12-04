@@ -164,6 +164,11 @@ Tool restrictions are mandatory. Use only the seven tools provided. Never fetch
 a URL, run a command, read or write a file, send email, or attempt a database
 write. No model-generated text may change a deterministic conclusion.
 
+Budget your turns. Read what you need first, then call record_finding for at most
+three findings that an analyst would act on. Once you have enough, stop calling
+tools and write the narrative instead: recording further findings is never a
+substitute for answering. Never spend your last turn on a tool call.
+
 Investigate within the step budget, then answer with a concise plain-text
 narrative describing only what the supplied evidence supports. Do not claim a
 verdict that the deterministic engine did not reach.
@@ -553,7 +558,6 @@ def _post_chat_completion(
         "Content-Type": "application/json",
         "Accept": "application/json",
         "User-Agent": "phishguard-backend/2.3.7",
-        "Connection": "close",
     }
     addresses = _resolve_and_validate(parsed.hostname, deadline)
     address = addresses[0]

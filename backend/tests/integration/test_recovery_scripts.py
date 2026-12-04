@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from app.core.config import SYNTHETIC_TEST_TOKEN, Settings, get_settings
+from app.core.config import Settings, get_settings
 from app.db.session import create_engine, create_session_factory, dispose_engine
 from app.models import EmailEvidence
 from sqlalchemy import select, text
@@ -37,7 +37,6 @@ def _settings(tmp_path: Path) -> Settings:
     base = get_settings()
     return base.model_copy(
         update={
-            "api_token": SYNTHETIC_TEST_TOKEN,
             "evidence_root": tmp_path / "evidence",
             "database_url": base.database_url_test,
             "postgres_db": base.postgres_test_db,

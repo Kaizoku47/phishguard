@@ -28,9 +28,21 @@ EXPECTED_WEIGHTS = {
     "free_mail_sender": 8,
     "attachment_type_mismatch": 12,
     "archive_attachment": 10,
-    "html_form_count": 20,
+    "html_form_count": 5,
     "suspicious_tld": 8,
     "missing_date": 5,
+    "display_name_brand_mismatch": 25,
+    "anchor_text_brand_mismatch": 20,
+    "url_credential_path": 15,
+    "url_ip_literal": 15,
+    "deceptive_domain_keyword": 12,
+    "url_shortener": 12,
+    "attachment_risky_extension": 18,
+    "url_reputation_hit": 20,
+    "newly_registered_domain": 25,
+    "recently_registered_domain": 12,
+    "benign_list_unsubscribe": -15,
+    "benign_domain_whitelisted": -20,
 }
 
 
@@ -70,10 +82,21 @@ def test_t45_aggregation_and_clamping() -> None:
         evaluated("punycode_host"),
         evaluated("link_host_count"),
         evaluated("archive_attachment"),
+        evaluated("display_name_brand_mismatch"),
     ]
+    # 20 + 18 + 5 + 15 + 15 + 10 + 10 + 25 = 118, clamped to 100.
     assert score_signals(signals) == 100
     assert clamp_score(150) == 100
     assert clamp_score(-5) == 0
+
+
+def test_benign_negative_contribution_reduces_the_score() -> None:
+    positive = [evaluated("html_form_count"), evaluated("link_host_count")]
+    assert score_signals(positive) == 15
+    with_marker = [*positive, evaluated("benign_list_unsubscribe")]
+    assert score_signals(with_marker) == 0
+    # A single benign marker cannot push the score below zero.
+    assert score_signals([evaluated("benign_list_unsubscribe")]) == 0
 
 
 def test_t45_all_risk_boundaries() -> None:

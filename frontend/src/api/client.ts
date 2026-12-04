@@ -1,0 +1,192 @@
+import type { AttachmentList, EmailStatus, IntegrityStatus, InvestigationBundle, ParsedMetadata, PdfDownload, Report } from './types';
+import { safeApiMessage } from '../utils/api-messages';
+import { resolveApiBaseUrl } from '../config/api-url';
+import { parseContentDispositionFilename, safePdfFilename } from '../utils/pdf-download';
+
+// Production builds fail before this point if the URL is missing or insecure.
+export const API_BASE = resolveApiBaseUrl(
+  import.meta.env.VITE_API_BASE_URL,
+  import.meta.env.MODE === 'production',
+);
+
+export type ApiErrorKind =
+  | 'auth'
+  | 'not-found'
+  | 'not-analyzed'
+  | 'validation'
+  | 'network'
+  | 'server';
+
+export class ApiError extends Error {
+  readonly kind: ApiErrorKind;
+  readonly status: number | null;
+
+  constructor(kind: ApiErrorKind, status: number | null, message: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.kind = kind;
+    this.status = status;
+  }
+}
+
+function detailFromBody(body: unknown, fallback: string): string {
+  if (typeof body === 'string' && body.trim()) return body;
+  if (body && typeof body === 'object') {
+    const detail = (body as { detail?: unknown }).detail;
+    if (typeof detail === 'string' && detail.trim()) return detail;
+    if (Array.isArray(detail)) {
+      const messages = detail
+        .map((item) =>
+          item && typeof item === 'object' && 'msg' in item ? String((item as { msg: unknown }).msg) : '',
+        )
+        .filter(Boolean);
+      if (messages.length) return messages.join(' ');
+    }
+  }
+  return fallback;
+}
+
+export function kindForStatus(status: number): ApiErrorKind {
+  switch (status) {
+    case 401:
+      return 'auth';
+    case 404:
+      return 'not-found';
+    case 409:
+      return 'not-analyzed';
+    case 422:
+      return 'validation';
+    default:
+      return 'server';
+  }
+}
+
+async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      credentials: 'omit',
+      signal,
+    });
+  } catch (error) {
+    if (signal?.aborted || (error instanceof DOMException && error.name === 'AbortError')) {
+      throw error;
+    }
+    throw new ApiError('network', null, 'Network error. Confirm the local API is running and retry.');
+  }
+
+  const body: unknown = await response.json().catch(() => null);
+  if (!response.ok) {
+    const detail = detailFromBody(body, `Request failed (HTTP ${response.status}).`);
+    throw new ApiError(kindForStatus(response.status), response.status, detail);
+  }
+  return body as T;
+}
+
+function endpoint(path: string, uuid: string): string {
+  return `/api/v1/emails/${encodeURIComponent(uuid)}${path}`;
+}
+
+export function fetchReport(uuid: string, signal?: AbortSignal): Promise<Report> {
+  return getJson<Report>(endpoint('/report', uuid), signal);
+}
+
+export function fetchAttachments(uuid: string, signal?: AbortSignal): Promise<AttachmentList> {
+  return getJson<AttachmentList>(endpoint('/attachments', uuid), signal);
+}
+
+export function fetchMetadata(uuid: string, signal?: AbortSignal): Promise<ParsedMetadata> {
+  return getJson<ParsedMetadata>(endpoint('/metadata', uuid), signal);
+}
+
+export function fetchEmailStatus(uuid: string, signal?: AbortSignal): Promise<EmailStatus> {
+  return getJson<EmailStatus>(endpoint('', uuid), signal);
+}
+
+export function fetchIntegrity(uuid: string, signal?: AbortSignal): Promise<IntegrityStatus> {
+  return getJson<IntegrityStatus>(endpoint('/integrity', uuid), signal);
+}
+
+const PDF_ERROR_MESSAGE = 'PDF export failed. The report is still available on screen.';
+
+export async function fetchReportPdf(uuid: string, signal?: AbortSignal): Promise<PdfDownload> {
+  const fallbackName = safePdfFilename(uuid);
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}${endpoint('/report.pdf', uuid)}`, {
+      method: 'GET',
+      headers: { Accept: 'application/pdf' },
+      credentials: 'omit',
+      signal,
+    });
+  } catch (error) {
+    if (signal?.aborted || (error instanceof DOMException && error.name === 'AbortError')) {
+      throw error;
+    }
+    throw new ApiError('network', null, PDF_ERROR_MESSAGE);
+  }
+
+  if (!response.ok) {
+    throw new ApiError(kindForStatus(response.status), response.status, PDF_ERROR_MESSAGE);
+  }
+
+  const contentType = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+  if (contentType !== 'application/pdf') {
+    throw new ApiError('server', response.status, PDF_ERROR_MESSAGE);
+  }
+
+  const blob = await response.blob();
+  if (blob.size === 0) throw new ApiError('server', response.status, PDF_ERROR_MESSAGE);
+  const header = new TextDecoder().decode(await blob.slice(0, 5).arrayBuffer());
+  if (header !== '%PDF-') throw new ApiError('server', response.status, PDF_ERROR_MESSAGE);
+
+  const filename = parseContentDispositionFilename(
+    response.headers.get('content-disposition'),
+    uuid,
+  );
+  return { blob, filename: filename || fallbackName };
+}
+
+function warningFor(label: string, error: unknown): string {
+  if (error instanceof ApiError) {
+    return `${label} unavailable: ${safeApiMessage(error.status, error.kind)}`;
+  }
+  return `${label} unavailable: ${safeApiMessage(null, 'server')}`;
+}
+
+export async function fetchInvestigation(
+  uuid: string,
+  signal?: AbortSignal,
+): Promise<InvestigationBundle> {
+  const report = await fetchReport(uuid, signal);
+  const warnings: string[] = [];
+
+  const [attachmentsResult, metadataResult] = await Promise.allSettled([
+    fetchAttachments(uuid, signal),
+    fetchMetadata(uuid, signal),
+  ]);
+
+  let attachments: AttachmentList = { items: [] };
+  let metadata: ParsedMetadata = { links: [] };
+
+  if (attachmentsResult.status === 'fulfilled') {
+    attachments = attachmentsResult.value;
+  } else if (!signal?.aborted) {
+    warnings.push(warningFor('Attachment metadata', attachmentsResult.reason));
+  }
+
+  if (metadataResult.status === 'fulfilled') {
+    metadata = metadataResult.value;
+  } else if (!signal?.aborted) {
+    warnings.push(warningFor('Parsed metadata', metadataResult.reason));
+  }
+
+  return { report, attachments, metadata, warnings };
+}
+
+export function toApiError(error: unknown): ApiError {
+  if (error instanceof ApiError) return error;
+  return new ApiError('server', null, 'The request could not be completed.');
+}

@@ -5,9 +5,12 @@ email, analyses it in an isolated and non-executing pipeline, enriches it with
 threat intelligence, produces an explainable risk score, and gives an analyst a
 reviewable report backed by an auditable decision trail.
 
-> **Status: backend through Milestone 2.3.7.** Database, ingestion API,
-> deterministic analysis, OTX intelligence and the supplementary AI agent are
-> implemented. The frontend remains planned. AI investigation uses NVIDIA NIM
+> **Status: Milestone 2.3.9 remediation.** Backend through the supplementary AI
+> agent and the React/TypeScript frontend are implemented in the working tree.
+> The authoritative architecture is
+> `PHISHGUARD-Milestone-2.3-Architecture-Design-Revision-5.2.2.md`; it takes
+> precedence over all older design documents and status notes. The frontend is
+> not yet delivered through Git (finding F-02). AI investigation uses NVIDIA NIM
 > with Nemotron 3 Ultra and is disabled until `PHISHGUARD_AGENT_ENABLED=true`
 > with a valid key. Use synthetic evidence only when testing the agent.
 
@@ -64,18 +67,18 @@ the message is data to be examined, never code that can run.
 
 ## Technology stack
 
-| Layer | Planned choice |
+| Layer | Implemented choice |
 |---|---|
 | Backend | Python 3.12, FastAPI, Pydantic v2 |
 | ORM and migrations | SQLAlchemy 2.0 (async), Alembic |
-| Database | PostgreSQL 16 with JSONB for analysis artefacts |
-| Queue and cache | Redis, with a worker process for ingestion and enrichment |
-| Email parsing | Python standard library `email` package |
-| Frontend | React, TypeScript, Vite, TanStack Query, Tailwind CSS |
-| Testing | pytest, Vitest, Playwright |
-| Packaging | Docker and Docker Compose |
-| CI/CD | GitHub Actions, including secret, dependency and container scanning |
-| AI agent | Provider-agnostic client behind a constrained tool interface |
+| Database | PostgreSQL 16 with JSONB for parsed headers and intelligence |
+| Queue and cache | None. One process, one worker, an in-process concurrency semaphore and a bounded in-process lookup cache, per Revision 5.2.2 §3.3 |
+| Email parsing | Python standard library `email` package with strict body-decoding validation |
+| Frontend | React 19, TypeScript, Vite, plain CSS, Lucide SVG icons; fonts self-hosted |
+| Testing | pytest (unit and integration), Vitest, React Testing Library |
+| Packaging | Source archives; Docker Compose provides only the local PostgreSQL service. Application container images are deferred |
+| CI/CD | GitHub Actions: hygiene, backend lint/tests/migrations/pip-audit, secret scan, Dependabot config, and a frontend job that becomes valid once F-02 is resolved |
+| AI agent | NVIDIA NIM client behind seven fixed read-only tools; deterministic result remains authoritative |
 
 ## High-level architecture
 
@@ -87,27 +90,31 @@ the message is data to be examined, never code that can run.
                                       | HTTPS / JSON
                                       v
                         +---------------------------+
-                        |       FastAPI API         |  validates and stores
-                        |  (untrusted input only)   |
+                        |       FastAPI API         |  validation
                         +-------------+-------------+
                                       |
                     +-----------------+-----------------+
-                    |                                   |
-                    v                                   v
-        +-----------------------+           +-----------------------+
-        |   Postgres + Redis    |           |   Worker process      |
-        |  messages, artefacts, | <-------- |  ingestion, analysis, |
-        |  scores, audit trail  |           |  enrichment           |
-        +-----------------------+           +-----------+-----------+
-                                                        |
-                              +-------------------------+---------------+
-                              |                         |               |
-                              v                         v               v
-                    +------------------+     +----------------+  +----------------+
-                    | Static analysis  |     | Threat intel   |  | AI agent       |
-                    | headers, URLs,   |     | adapters via   |  | read-only      |
-                    | attachments      |     | SSRF guard     |  | tools + audit  |
-                    +------------------+     +----------------+  +----------------+
+                    |  ONE Python process, ONE worker   |
+                    |  (no Redis, queue or broker)      |
+                    +-------------+---------------------+
+                                  |
+              +-------------------+--------------------+
+              |                                        |
+              v                                        v
++-------------------------------+      +-------------------------------+
+| In-process services           |      | PostgreSQL (five tables)      |
+| parser | evidence store |     |      | evidence metadata, parsed     |
+| scoring | intel | AI agent    |      | data, audit, analysis result  |
++-------------------------------+      +-------------------------------+
+              |                                        ^
+              +-------------------+--------------------+
+                                  |
+                                  v
+              +-------------------------------+
+              | Local evidence filesystem     |
+              | raw .eml, UUID paths, 0600     |
+              | incremental + verified SHA256 |
+              +-------------------------------+
 ```
 
 The upload path never executes anything. Attachments are hashed and described,
@@ -141,39 +148,45 @@ Full detail lives in [docs/SECURITY.md](docs/SECURITY.md).
 
 ## Development status
 
-Milestone 2.2 — database infrastructure. Present in the repository:
+Implementation reaches Milestone 2.3.9. Authoritative design: Revision 5.2.2,
+plus the dated 2026-11-27 local-use authentication change record.
 
-| Item | State |
+PHISHGUARD is a locally operated, single-user application. No registration,
+login, account management, bearer-token entry or external identity provider is
+required. The backend binds to `127.0.0.1` by default. Network-exposed
+deployments are outside the default security model and need a separate review.
+
+| Area | Current state |
 |---|---|
-| Root `.gitignore` | Created |
-| `.env.example` | Created |
-| `README.md` | Created |
-| `docs/ARCHITECTURE.md` | Created |
-| `docs/SECURITY.md` | Created |
-| `docs/DEVELOPMENT.md` | Created |
-| `.github/workflows/ci.yml` | Created — hygiene, backend quality, Gitleaks, Dependabot config validation |
-| `.github/dependabot.yml` | Created — GitHub Actions and pip (`/backend`) ecosystems |
-| `LICENSE` | Created — MIT |
-| `PHASE2-ARCHITECTURE.md` | Preserved planning record from the previous phase |
-| `.opencode/` | Preserved working OpenCode/ECC configuration |
-| `docker-compose.yml` | Created — PHISHGUARD PostgreSQL service on 127.0.0.1:5434 |
-| `docs/DATABASE.md` | Created — database setup, migrations, testing, troubleshooting |
-| `backend/` | FastAPI: config, logging, `GET /health`, `GET /ready`, `GET /api/v1/health`, 79 tests (72 unit + 7 integration), CI-integrated |
+| Backend | FastAPI app factory with raw `.eml` upload, streaming evidence storage, strict MIME parsing, deterministic scoring, fixed-host threat intelligence, optional NVIDIA NIM narrative, and report/deletion/integrity endpoints; no application authentication |
+| Database | Five tables (`email_evidence`, `parsed_emails`, `email_attachments`, `audit_events`, `analysis_results`) with Alembic migrations and tombstone deletion |
+| Frontend | React/TypeScript/Vite dashboard in `frontend/` with no login screen, self-hosted fonts, and explicit HTTPS API URL in production; untracked in Git (F-02) |
+| Tests | 622 backend tests including integration tests; 98 frontend tests; Ruff, TypeScript, production build, `alembic check` and dependency audits |
+| CI | Hygiene, backend lockfile install, lint, format, unit and integration tests, migration checks, `pip-audit`, secret scan, Dependabot validation, and a frontend job gated on F-02 |
+| Containers | `docker-compose.yml` provides only the isolated PostgreSQL 16 service. Application images and image scanning are deferred (Revision 5.2.2 §16.9) |
 
-**What the backend does today:** starts, validates its configuration, exposes
-liveness and readiness endpoints, runs SQLAlchemy 2 async against an isolated
-PostgreSQL 16 service, and applies Alembic migrations. Logging redacts
-credentials.
+**Authoritative result boundary.** Deterministic score, band, signals, missing
+evidence and engine version are authoritative. The AI narrative is supplementary
+and cannot change them. Sender-supplied SPF/DKIM/DMARC headers are stored as
+evidence and never interpreted as verified authentication outcomes.
 
-**What it does not do:** no email ingestion, no `.eml` parsing, no phishing
-analysis, no threat intelligence, no risk scoring, no AI agent, no domain
-tables, and no authentication. The schema is intentionally empty.
+`PHASE2-ARCHITECTURE.md` is a historical planning snapshot and is not a source of
+current requirements. Production deployment is not part of this milestone.
 
-The CI workflow runs four checks: repository hygiene, backend quality (Ruff
-lint, Ruff format, Pytest with coverage), secret scanning, and Dependabot
-configuration validation. It does not yet run frontend tests, dependency
-vulnerability auditing or container scanning, because those targets do not exist
-yet.
+## Local use
+
+1. Install Python 3.12+, Node.js 20+ and the isolated PostgreSQL service.
+2. Configure `backend/.env` from `.env.example`. No application token is needed.
+3. Start the backend with `--host 127.0.0.1 --port 8000`.
+4. Start the frontend with `npm ci && npm run dev` from `frontend/`.
+5. Open the frontend, upload a synthetic `.eml`, then load the report by UUID.
+
+The API accepts only explicit loopback Host authorities on the configured port
+and validates browser `Origin` on state-changing requests against the explicit
+CORS allow-list. Local non-browser tools that omit `Origin` still work. Local
+users are responsible for operating-system access control and for protecting
+the machine that runs PHISHGUARD. Do not expose the backend to a LAN, public
+network or reverse proxy without a separate security review.
 
 ## Roadmap
 

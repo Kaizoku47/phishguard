@@ -1,7 +1,7 @@
-"""Authenticated email endpoints A4-A9.
+"""Local email endpoints A4-A9.
 
 No raw body, attachment bytes, filesystem path or storage id is ever returned.
-The report endpoint A10 belongs to Milestone 2.3.7 and is deliberately absent.
+The report endpoint A10 is implemented in ``app/api/v1/analysis.py``.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from uuid import UUID
 from fastapi import APIRouter, Request
 from pydantic import BaseModel
 
-from app.api.dependencies import AuthDep, SessionFactoryDep, SettingsDep
+from app.api.dependencies import SessionFactoryDep, SettingsDep
 from app.core.exceptions import UnsupportedMediaTypeError
 from app.services.evidence import EvidenceStore
 from app.services.ingestion import (
@@ -116,7 +116,6 @@ def _store(settings: Any) -> EvidenceStore:
 @router.post("/emails", response_model=UploadResponse, status_code=201)
 async def upload_email(
     request: Request,
-    _: AuthDep,
     settings: SettingsDep,
     session_factory: SessionFactoryDep,
 ) -> UploadResponse:
@@ -136,7 +135,6 @@ async def upload_email(
 @router.get("/emails/{email_id}", response_model=EmailStatusResponse)
 async def email_status(
     email_id: UUID,
-    _: AuthDep,
     session_factory: SessionFactoryDep,
 ) -> EmailStatusResponse:
     return EmailStatusResponse(**await get_status(email_id, session_factory))
@@ -145,7 +143,6 @@ async def email_status(
 @router.get("/emails/{email_id}/metadata", response_model=ParsedMetadataResponse)
 async def email_metadata(
     email_id: UUID,
-    _: AuthDep,
     session_factory: SessionFactoryDep,
 ) -> ParsedMetadataResponse:
     return ParsedMetadataResponse(**await get_metadata(email_id, session_factory))
@@ -154,7 +151,6 @@ async def email_metadata(
 @router.get("/emails/{email_id}/attachments", response_model=AttachmentListResponse)
 async def email_attachments(
     email_id: UUID,
-    _: AuthDep,
     session_factory: SessionFactoryDep,
 ) -> AttachmentListResponse:
     items = await get_attachments(email_id, session_factory)
@@ -164,7 +160,6 @@ async def email_attachments(
 @router.get("/emails/{email_id}/integrity", response_model=IntegrityResponse)
 async def email_integrity(
     email_id: UUID,
-    _: AuthDep,
     settings: SettingsDep,
     session_factory: SessionFactoryDep,
 ) -> IntegrityResponse:
@@ -174,7 +169,6 @@ async def email_integrity(
 @router.delete("/emails/{email_id}", response_model=DeleteResponse)
 async def delete_email(
     email_id: UUID,
-    _: AuthDep,
     settings: SettingsDep,
     session_factory: SessionFactoryDep,
 ) -> DeleteResponse:

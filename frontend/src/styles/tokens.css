@@ -1,0 +1,110 @@
+/* PHISHGUARD — NEURAL SENTINEL semantic design tokens. Dark-only. */
+:root {
+  color-scheme: dark;
+
+  /* Surface architecture */
+  --void: #070b14;
+  --void-deep: #050811;
+  --surface-deep: #0b1220;
+  --surface: #101b2b;
+  --surface-elevated: #15243a;
+  --surface-hover: #1b2e49;
+  --surface-inset: #0a1322;
+
+  /* Type */
+  --ice: #e4f1ff;
+  --ice-dim: #b9cbe0;
+  --muted: #8295ad;
+  --muted-deep: #647991;
+  --on-accent: #04121a;
+
+  /* Brand spectrum */
+  --cyan: #42e8e0;
+  --cyan-bright: #7ff7f0;
+  --cyan-soft: rgba(66, 232, 224, 0.12);
+  --cyan-line: rgba(66, 232, 224, 0.38);
+  --violet: #8877ff;
+  --violet-soft: rgba(136, 119, 255, 0.13);
+  --violet-line: rgba(136, 119, 255, 0.36);
+
+  /* Semantic states */
+  --danger: #ff526b;
+  --danger-soft: rgba(255, 82, 107, 0.13);
+  --warning: #ffbe55;
+  --warning-soft: rgba(255, 190, 85, 0.13);
+  --success: #4de0a0;
+  --success-soft: rgba(77, 224, 160, 0.12);
+
+  /* Lines and atmosphere */
+  --border-faint: rgba(157, 196, 230, 0.1);
+  --border-soft: rgba(157, 196, 230, 0.16);
+  --border-default: rgba(157, 196, 230, 0.24);
+  --border-bright: rgba(66, 232, 224, 0.5);
+  --grid-line: rgba(66, 232, 224, 0.045);
+  --focus: var(--cyan);
+
+  /* Typography */
+  --font-display: 'Space Grotesk', 'Sora', ui-sans-serif, system-ui, sans-serif;
+  --font-body: 'IBM Plex Sans', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: 'IBM Plex Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --text-2xs: 0.6875rem;
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-base: 1rem;
+  --text-lg: 1.125rem;
+  --text-xl: 1.375rem;
+  --text-2xl: 1.875rem;
+  --text-3xl: 2.5rem;
+  --text-4xl: 3.125rem;
+  --leading-tight: 1.12;
+  --leading-snug: 1.35;
+  --leading-normal: 1.6;
+  --tracking-caps: 0.16em;
+  --tracking-wide: 0.08em;
+
+  /* Spacing — 4px rhythm */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.25rem;
+  --space-6: 1.5rem;
+  --space-8: 2rem;
+  --space-10: 2.5rem;
+  --space-12: 3rem;
+  --space-16: 4rem;
+
+  /* Radii */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 16px;
+  --radius-xl: 22px;
+  --radius-pill: 999px;
+
+  /* Depth */
+  --shadow-sm: 0 1px 0 rgba(255, 255, 255, 0.03), 0 8px 24px rgba(2, 6, 14, 0.35);
+  --shadow-md: 0 18px 50px rgba(2, 6, 14, 0.55);
+  --glow-cyan: 0 0 28px rgba(66, 232, 224, 0.18);
+  --glow-violet: 0 0 34px rgba(136, 119, 255, 0.16);
+
+  /* Gradients */
+  --gradient-brand: linear-gradient(135deg, var(--cyan) 0%, var(--violet) 100%);
+  --gradient-surface: linear-gradient(160deg, rgba(21, 36, 58, 0.92) 0%, rgba(11, 18, 32, 0.96) 100%);
+  --gradient-line: linear-gradient(90deg, transparent, var(--cyan-line), transparent);
+
+  /* Motion */
+  --motion-fast: 120ms;
+  --motion-base: 200ms;
+  --motion-slow: 320ms;
+  --motion-panel: 520ms;
+  --motion-orbit-left: 26s;
+  --motion-orbit-right: 34s;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.45, 0, 0.25, 1);
+
+  /* Layout */
+  --sidebar-width: 268px;
+  --header-height: 76px;
+  --content-max: 1240px;
+  --focus-ring: 2px;
+}

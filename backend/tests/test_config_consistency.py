@@ -16,7 +16,6 @@ from app.core.config import Settings
 from pydantic import ValidationError
 
 BASE = {
-    "PHISHGUARD_SECRET_KEY": "x-not-a-real-secret-0123456789",
     "PHISHGUARD_ENVIRONMENT": "test",
 }
 

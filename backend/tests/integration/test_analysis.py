@@ -30,7 +30,14 @@ def _digest(value: str) -> str:
 
 def _test_settings():
     """Deterministic settings: the agent must not depend on ambient .env state."""
-    return get_settings().model_copy(update={"agent_enabled": False, "agent_api_key": None})
+    return get_settings().model_copy(
+        update={
+            "agent_enabled": False,
+            "agent_api_key": None,
+            "otx_api_key": None,
+            "rdap_enabled": False,
+        }
+    )
 
 
 @pytest.mark.asyncio

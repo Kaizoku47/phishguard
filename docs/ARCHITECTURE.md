@@ -1,9 +1,23 @@
-# PHISHGUARD Architecture
+# PHISHGUARD Architecture (historical design note)
 
-> **Status: design only.** Nothing described here is implemented. There is no
-> backend, frontend, database schema, analysis module or agent code in this
-> repository yet. This document describes the architecture the implementation
-> will follow, so that design decisions are reviewable before code exists.
+> **Status: superseded where it conflicts with Revision 5.2.2.** This file is a
+> preserved design record, not a statement of current implementation. The
+> authoritative reference is
+> `PHISHGUARD-Milestone-2.3-Architecture-Design-Revision-5.2.2.md`.
+> Backend, frontend, five-table schema, analysis and agent code now exist.
+>
+> The deployment model below (sections 3, 4 and 8) still mentions a queue,
+> worker and Redis. That was an early proposal and is **not implemented**:
+> Revision 5.2.2 §3.3 requires one Python process, one worker, one PostgreSQL
+> database, one local evidence filesystem, and no Redis, Celery, broker or
+> background job system. Ingest, parse, score and the optional agent run inline.
+>
+> Section 5 lists eight planned entities and per-run history. The implemented
+> schema is exactly five tables with one current analysis result per evidence
+> row; there is no history table. Section 6's example signals must not be read
+> as implemented rules: sender-supplied SPF/DKIM/DMARC headers are never
+> interpreted, and threat-intelligence results never change the score.
+> Current status and deviations are recorded in section 12 below.
 
 ## Contents
 
@@ -261,3 +275,209 @@ Named explicitly so they are not assumed:
 5. Whether scoring weights live in configuration or in code.
 6. Whether the agent runs inline in the worker or in its own process, given that
    the tool surface is read-only and could be mediated by an internal interface.
+   **Resolved by Revision 5.2.2:** it runs inline in the single process.
+
+## 12. Current implementation status and deviations
+
+This section records the implemented state without changing the historical text above.
+
+| Area | Implemented state |
+|---|---|
+| Process model | One FastAPI process, one uvicorn worker. No Redis, Celery, broker, queue or background job system. A process-local `asyncio.Semaphore(4)` bounds concurrent ingestion. |
+| Schema | Five tables: `email_evidence`, `parsed_emails`, `email_attachments`, `audit_events`, `analysis_results`. No per-run history tables. |
+| Upload | Raw `message/rfc822` body via `request.stream()`, 10 MiB cap enforced while streaming. No multipart dependency. |
+| Storage | UUID-derived paths, `O_EXCL`/`O_NOFOLLOW`, explicit `0600` files and `0700` directories, incremental SHA-256 with an independent re-read before publication, directory fsync, tombstone deletion and retained audit events. |
+| Parsing | `email.policy.default`, bounded MIME traversal, strict base64 and quoted-printable validation, `body_decode_status`, attachment metadata and digests. Attached messages remain opaque; no attachment is opened, executed, decompressed, previewed or downloaded. |
+| Deterministic result | Explicit signals with severities and reasons; contributions from unevaluated signals are zero; missing evidence is visible. The score, band, signals, missing evidence and engine version are persisted and authoritative. |
+| Intelligence | Fixed outbound host allow-list, HTTPS, validated DNS answers, connection to a pinned address, TLS hostname verification, redirects refused, bounded responses and cached lookups. Failures appear as missing intelligence; they never alter the score. |
+| AI agent | Seven fixed read-only tools, strict argument validation, step and call budgets, bounded responses. It writes only narrative columns and cannot change the deterministic result. Provider failure leaves the report valid. |
+| Frontend | React/TypeScript/Vite with plain CSS, no login or token state, self-hosted OFL fonts, explicit HTTPS API URL in production, and report-only CSP. Not yet delivered through Git (finding F-02). |
+| API access | No application login or bearer token. A central guard validates Host against explicit loopback authorities and the configured backend port, and validates browser Origin for state-changing methods against the CORS allow-list. Requests without Origin remain supported for local non-browser clients. CORS still requires explicit origins and never uses a wildcard. |
+
+Implementation details that remain below the architecture's level of specification:
+
+- Risk-band cut-offs are 25 / 50 / 80 in `backend/app/services/analysis/score.py`. They are implementation details unless formally incorporated into a future architecture revision.
+- `analysis_results` has an additional `email_evidence_id` index for lookup efficiency. It is an implementation detail.
+- Evidence publication uses `os.link` plus unlink instead of `os.replace`. Rationale: `os.link` is atomic on one filesystem, fails when a destination already exists, and can be anchored to an `O_DIRECTORY | O_NOFOLLOW` descriptor. `os.replace` silently overwrites and cannot be descriptor-anchored. This is deliberate and security-strengthening.
+- CI uses `pip-audit` on the fully pinned installed closure. `pip-audit` skips the local `phishguard-backend` distribution because it is not published on PyPI; the local application itself is not third-party audited.
+- Application container images, image scanning and production hosting remain deferred. `docker-compose.yml` provides only the isolated local PostgreSQL service.
+
+## 13. Dated architecture change record — 2026-11-27
+
+**Decision.** Remove application-level bearer-token authentication from the
+local PHISHGUARD application. Historical sections describing D-1, A4–A10 token
+checks and `bootstrap_token.py` remain as records of the earlier design. They
+do not describe the current implementation.
+
+**Reason.** PHISHGUARD is now a self-hosted, locally operated, single-user
+application distributed through GitHub. The intended workflow is install,
+start, open the browser, upload and review. Registration, login, token entry and
+an identity provider add friction without protecting a trusted loopback
+deployment. The token was a shared static secret, not a user identity.
+
+**What changed.** The API accepts local requests without an `Authorization`
+header. `app/core/auth.py`, `require_bearer_token`, `AuthDep`,
+`AuthenticationRequiredError`, the 401 handler, `PHISHGUARD_API_TOKEN` and the
+unused session-signing `PHISHGUARD_SECRET_KEY` were removed. The frontend opens
+directly in its main interface with no token input or session-clear control.
+
+**What did not change.** Localhost binding, explicit-origin CORS with no
+wildcard, security headers, report-only CSP, upload limits, MIME bounds, path
+traversal protection, SSRF guard, evidence integrity, descriptor-anchored
+no-overwrite publication, tombstone deletion, filesystem permissions, safe
+error responses and secret redaction remain in force.
+
+**Boundary.** Removing authentication is safe only for the intended trusted
+local-use deployment. A LAN, public network or reverse-proxy deployment needs a
+separate security review and appropriate access controls. Local users are
+responsible for operating-system access control and host protection.
+
+## 14. Dated architecture change record — 2026-11-27: localhost request guard
+
+**Decision.** Add a small, central Host and browser-Origin guard to close F-01
+and F-02 from the post-authentication-removal security review. This is a
+local-only request-boundary control, not authentication.
+
+**Host validation.** `backend/app/core/request_guard.py` parses the single real
+Host header as an authority. Accepted authorities are `127.0.0.1:<api_port>`,
+`localhost:<api_port>` and `[::1]:<api_port>`. Malformed authorities, unexpected
+ports, arbitrary hostnames, attacker-controlled suffixes and duplicate Host
+headers are rejected before routing. `X-Forwarded-Host` is never consulted and
+cannot override the validated Host.
+
+**Origin validation.** State-changing methods (`POST`, `PUT`, `PATCH`, `DELETE`)
+require an `Origin` that exactly matches an entry in the existing
+`PHISHGUARD_CORS_ORIGINS` allow-list. `Origin: null`, malformed values,
+unexpected schemes or ports and subdomains are rejected. Origin parsing rejects
+any whitespace and any duplicate Origin header. A missing `Origin` identifies a
+non-browser client and remains supported after Host validation.
+
+**Ordering.** The effective outer-to-inner order is security headers, local
+request guard, CORS, routing. Rejected requests still receive existing security
+headers and a fixed, non-sensitive `403` body with no configuration detail.
+
+**Preserved behavior.** No authentication, account, provider or new origin
+allow-list was introduced. Loopback binding, database binding, upload limits,
+MIME bounds, SSRF guard, evidence integrity, no-overwrite publication,
+tombstone deletion and all other controls remain unchanged.
+
+## 15. Dated architecture change record — 2026-12-03: Tier 1 signal coverage
+
+**Decision.** Extend the deterministic signal set after a measured engine-quality
+probe showed the v1 rules both false-positived on ordinary bulk mail and missed a
+common credential-harvesting pattern.
+
+**Measured before.** A legitimate six-link HTML newsletter with a search form
+scored 30/medium (`link_host_count` + `html_form_count`). A credential harvester
+whose display name claimed "Microsoft Account Team" while the From domain was
+`ms-account-verify.com` scored 0/low, because the rule set never compared the
+display name to the domain.
+
+**Added signals** (weights in the single `SIGNAL_WEIGHTS` table):
+
+```text
+display_name_brand_mismatch    25   display-name brand ≠ sender domain
+anchor_text_brand_mismatch     20   visible link text brand ≠ href domain
+url_credential_path            15   credential word in a path on a non-brand host
+url_ip_literal                 15   body link points at a bare IP address
+deceptive_domain_keyword       12   sender domain built from credential wording
+url_shortener                  12   link host is a known shortener
+attachment_risky_extension     18   executable, macro-enabled or double extension
+benign_list_unsubscribe       -15   List-Unsubscribe / List-Id present
+```
+
+**Re-weight.** `html_form_count` 20 → 5. Any `<form>` tag is the weakest and most
+false-positive-prone rule in the set; modern phish links out instead of embedding
+forms.
+
+**Negative contributions.** `SIGNAL_WEIGHTS` may now hold negative values. These
+are benign observations, not verdicts: they let legitimate-message markers cancel
+false positives. Scoring still sums evaluated signals only and clamps to 0–100, so
+a benign marker can never produce a negative score and unevaluated signals still
+contribute zero. `RiskBand` thresholds are unchanged.
+
+**Measured after.** The newsletter scores 0/low; the evasive phish scores
+52/high. Both are pinned as regression tests in
+`backend/tests/test_engine_quality.py`. The Milestone 2.3.5 implementation report
+retains the earlier weight table as a historical record.
+
+**Boundary.** These remain fixed, offline heuristics. No URL is fetched, no
+redirect followed, no redirect chain resolved, no domain age looked up and no
+external reputation consulted. `auth_results_unverifiable` stays unevaluated by
+design. Tier 2 work (domain age, URL reputation, trusted auth-results ingestion)
+is not part of this record.
+
+## 16. Dated architecture change record — 2026-12-03: online evidence layer
+
+**Decision.** Extend threat intelligence from domain/hash reputation to three
+evidence-backed inputs, and let them contribute to the deterministic score. The
+rules remain reproducible; what changes is that some inputs are external facts
+recorded at analysis time instead of properties of the message.
+
+**Added lookups.**
+
+```text
+OTX URL indicator      /api/v1/indicators/url/{url}/general   (existing key)
+  -> urls{<percent-encoded url>: {pulse_count, validation, false_positive}}
+RDAP registration      IANA bootstrap -> per-TLD registry      (no key)
+  -> registrations{<registrable domain>: {registered_at, age_days, registrar}}
+OTX validation[]       whitelist / popularity strings           (existing key)
+```
+
+**Added signals.**
+
+```text
+url_reputation_hit             20   a body URL appears in >=1 OTX pulse
+newly_registered_domain        25   sender domain registered <=30 days ago
+recently_registered_domain     12   sender domain registered 31..90 days ago
+benign_domain_whitelisted     -20   provider lists the sender domain as whitelisted
+```
+
+**Ordering change.** `collect_intelligence` now runs before scoring, and
+`evaluate_intelligence_signals` contributes after it. Previously intelligence ran
+after `build_score_result` and could not affect the verdict. Offline signals
+still evaluate first, in their own fixed order.
+
+**A failed lookup still contributes nothing.** The signal reads a collected
+entry; if the lookup failed the entry is absent, the signal does not fire, and
+the failure is recorded in `intelligence.missing`. A provider outage lowers
+detection breadth, never the ability to analyse.
+
+**SSRF boundary preserved.** RDAP hosts come only from the IANA bootstrap file
+(`data.iana.org`), never from message content; resolution is validated and the
+connection is pinned to the validated address, exactly like OTX. Redirects are
+refused. `PHISHGUARD_RDAP_ENABLED=false` keeps the deployment fully offline.
+No URL from a message is ever fetched.
+
+**Two defects fixed while wiring this.** `_lookup` consulted its cache before
+checking whether a key was configured, so cached provider data survived key
+removal; the key check now runs first. `_build_request` rejected an empty API key
+as invalid, which made every keyless RDAP request fail.
+
+**Cost.** Intel requests are paced at 1/second. A message with two link domains,
+one URL and two RDAP lookups adds roughly 8-10 seconds to analysis, visible on
+upload. Lookups are capped (5 per OTX operation, 3 RDAP registrations) and
+cached for 24 hours.
+
+**Boundary.** No redirect chain is followed, no page is fetched, no sandbox is
+involved. VirusTotal/URLhaus were evaluated and rejected: another key, lower rate
+limits, and overlapping coverage. Tier 3 (ML scoring) is out of scope.
+
+### 16.1 Reason wording
+
+Every reason code stored with an investigation has one plain-language explanation
+in `app/services/analysis/reasons.py`. The report endpoint returns that wording as
+`reason_label` (a scannable category) and `reason_text` (one sentence saying what
+happened and whether the verdict is affected), so the web report, the PDF and
+future clients read the same words. Raw codes stay in the response and in storage
+for audit; the PDF prints them in their own column.
+
+Two rules the wording follows:
+
+* a per-indicator failure is never described as a provider outage — "The provider
+  returned an error for this specific indicator" is correct where "provider
+  unavailable" was not;
+* missing evidence never reads as a clean result.
+
+Signals keep a fixed English title per id in the report UI, so a user sees
+"Sender domain registered in the last 30 days" rather than `newly_registered_domain`.

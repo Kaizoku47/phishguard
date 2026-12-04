@@ -1,4 +1,4 @@
-"""Authenticated ingestion, retrieval, deletion and startup recovery.
+"""Local ingestion, retrieval, deletion and startup recovery.
 
 This module owns the authoritative two-transaction sequence from Architecture
 Revision 5.2.2 §9.1. It is framework-neutral: the API layer passes async byte

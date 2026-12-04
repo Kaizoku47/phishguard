@@ -1,0 +1,471 @@
+import type { ReactNode } from 'react';
+import type { InvestigationBundle, Signal } from '../../api/types';
+import { formatBytes, formatTimestamp } from '../../utils/format';
+import {
+  authenticationMissing,
+  defang,
+  display,
+  fileExtension,
+  headerValues,
+  NA,
+  NO_RESULT,
+  NOT_CHECKED,
+  providerState,
+  senderDomain,
+  signalTitle,
+} from './report-utils';
+
+function SectionShell({
+  id,
+  title,
+  description,
+  note,
+  children,
+}: {
+  id: string;
+  title: string;
+  description: string;
+  note?: string;
+  children: ReactNode;
+}) {
+  return (
+    <section className="report-page-section" id={id} aria-labelledby={`${id}-title`} data-implemented="true">
+      <div className="surface-head">
+        <div>
+          <h3 className="surface-title" id={`${id}-title`}>{title}</h3>
+          <p className="surface-sub">{description}</p>
+        </div>
+      </div>
+      {children}
+      {note && <p className="panel-note">{note}</p>}
+    </section>
+  );
+}
+
+function Field({ label, value, code = false }: { label: string; value: ReactNode; code?: boolean }) {
+  return (
+    <div className="report-field">
+      <dt>{label}</dt>
+      <dd>{code ? <code>{value}</code> : value}</dd>
+    </div>
+  );
+}
+
+function EmptyLine({ children }: { children: ReactNode }) {
+  return <p className="panel-empty">{children}</p>;
+}
+
+export function EmailMetadataSection({ bundle }: { bundle: InvestigationBundle }) {
+  const { metadata } = bundle;
+  const received = headerValues(metadata.headers, 'received');
+  const authResults = headerValues(metadata.headers, 'authentication-results');
+  const returnPath = headerValues(metadata.headers, 'return-path');
+  const addresses = (values: string[] | null | undefined) =>
+    Array.isArray(values) && values.length > 0 ? values.join(', ') : NA;
+
+  return (
+    <SectionShell
+      id="report-section-metadata"
+      title="Email Metadata & Header Analysis"
+      description="Extracted values and explicitly unverifiable authentication inputs."
+      note="Header values are written by the sender, so they are shown but never counted. PHISHGUARD has no trusted receiving server, so it cannot confirm whether SPF, DKIM or DMARC passed. A missing result is not a pass."
+    >
+      <dl className="report-field-grid">
+        <Field label="Subject" value={display(metadata.subject)} />
+        <Field label="From" value={display(metadata.from_address)} />
+        <Field label="Display name" value={display(metadata.from_display_name)} />
+        <Field label="To" value={addresses(metadata.to_addresses)} />
+        <Field label="Cc" value={addresses(metadata.cc_addresses)} />
+        <Field label="Reply-To" value={addresses(metadata.reply_to_addresses)} />
+        <Field label="Message-ID" value={display(metadata.message_id)} />
+        <Field label="Date header" value={display(metadata.date_header)} />
+        <Field label="Parsed date" value={metadata.date_parsed ? formatTimestamp(metadata.date_parsed) : NA} />
+        <Field label="Return-Path" value={returnPath.length ? returnPath.join(', ') : 'Header not present'} />
+        <Field label="Authentication-Results" value={authResults.length ? authResults.join(', ') : 'Header not present'} />
+        <Field label="Body charset" value={display(metadata.body_charset)} />
+        <Field label="Multipart" value={metadata.multipart === undefined ? NA : String(metadata.multipart)} />
+        <Field label="MIME parts" value={metadata.part_count === undefined ? NA : String(metadata.part_count)} />
+        <Field label="Maximum depth" value={metadata.max_depth === undefined ? NA : String(metadata.max_depth)} />
+        <Field label="Parser version" value={display(metadata.parser_version)} />
+      </dl>
+
+      <div className="report-subblock">
+        <h4 className="surface-title">Received headers</h4>
+        {received.length === 0 ? (
+          <EmptyLine>No Received header was returned by the metadata endpoint.</EmptyLine>
+        ) : (
+          <ol className="report-value-list">
+            {received.map((value, index) => <li key={index}><code>{value}</code></li>)}
+          </ol>
+        )}
+      </div>
+
+      <details className="report-details">
+        <summary>Raw stored headers</summary>
+        {metadata.headers && Object.keys(metadata.headers).length > 0 ? (
+          <dl className="report-field-grid">
+            {Object.entries(metadata.headers).map(([name, values]) => (
+              <Field key={name} label={name} value={Array.isArray(values) ? values.join(' | ') : NA} />
+            ))}
+          </dl>
+        ) : (
+          <EmptyLine>No stored headers were returned.</EmptyLine>
+        )}
+      </details>
+    </SectionShell>
+  );
+}
+
+export function SenderDomainSection({ bundle }: { bundle: InvestigationBundle }) {
+  const { report, metadata } = bundle;
+  const intelligence = report.intelligence;
+  const domain = senderDomain(metadata.from_address);
+  const related = report.signals.filter((signal) =>
+    ['reply_to_mismatch', 'lookalike_sender_domain', 'free_mail_sender', 'suspicious_tld'].includes(signal.id),
+  );
+  const domainEntry = domain === NA ? undefined : intelligence.domains[domain];
+  const auth = authenticationMissing(report.missing_evidence);
+
+  return (
+    <SectionShell
+      id="report-section-sender"
+      title="Sender & Domain Analysis"
+      description="Sender-claimed identity, derived domain and stored domain observations."
+      note="Sender values are claims, not verified identity. No WHOIS, DNS, domain-age or geolocation check is implemented."
+    >
+      <dl className="report-field-grid">
+        <Field label="Sender address" value={display(metadata.from_address)} />
+        <Field label="Sender display name" value={display(metadata.from_display_name)} />
+        <Field label="Sender domain (derived)" value={domain} />
+        <Field label="Reply-To" value={metadata.reply_to_addresses?.join(', ') || 'Header not present'} />
+        <Field label="Authentication outcome" value="Not confirmed — written by the sender, so it cannot be checked" />
+      </dl>
+
+      <div className="report-subblock">
+        <h4 className="surface-title">Domain observations</h4>
+        {domainEntry ? (
+          <dl className="report-field-grid">
+            <Field label="Provider" value={display(domainEntry.provider)} />
+            <Field label="Reputation" value={domainEntry.reputation ?? NA} />
+            <Field label="Pulse count" value={domainEntry.pulse_count ?? 'No value returned'} />
+          </dl>
+        ) : (
+          <EmptyLine>{`No reputation result was returned for ${domain}. This is not a verdict.`}</EmptyLine>
+        )}
+        {auth && (
+          <div className="feedback feedback--error" role="status">
+            <strong>Authentication could not be checked</strong>
+            <p>{auth.reason}</p>
+          </div>
+        )}
+      </div>
+
+      <div className="report-subblock">
+        <h4 className="surface-title">Related findings</h4>
+        {related.length === 0 ? (
+          <EmptyLine>No sender or domain signals were returned. No verdict is inferred.</EmptyLine>
+        ) : (
+          <ul className="report-signal-list">
+            {related.map((signal, index) => <li key={`${signal.id}-${index}`}>{`${signalTitle(signal.id)} · ${signal.severity} · ${signal.evaluated ? `${signal.contribution} points` : 'not counted'}`}</li>)}
+          </ul>
+        )}
+      </div>
+    </SectionShell>
+  );
+}
+
+export function UrlAnalysisSection({ bundle }: { bundle: InvestigationBundle }) {
+  const { metadata, report } = bundle;
+  const intelligence = report.intelligence;
+  const links = Array.isArray(metadata.links) ? metadata.links : [];
+  const urlSignals = report.signals.filter((signal) =>
+    ['link_host_count', 'url_credential_scheme', 'punycode_host', 'suspicious_tld'].includes(signal.id),
+  );
+
+  return (
+    <SectionShell
+      id="report-section-urls"
+      title="URL Analysis"
+      description="URLs extracted from message bodies as text evidence."
+      note="These URLs are never fetched, resolved or visited. A missing reputation result is not a safety verdict. No normalized-URL field is returned by the API."
+    >
+      {links.length === 0 ? (
+        <EmptyLine>No URLs were returned by the metadata endpoint. This is not a safety verdict.</EmptyLine>
+      ) : (
+        <div className="table-scroll">
+          <table className="data-table">
+            <thead>
+              <tr><th scope="col">Original URL</th><th scope="col">Display form</th><th scope="col">Host</th><th scope="col">Reputation</th></tr>
+            </thead>
+            <tbody>
+              {links.map((link, index) => {
+                const raw = display(link.url, NA);
+                const host = display(link.host, NA);
+                const entry = host === NA ? undefined : intelligence.domains[host];
+                return (
+                  <tr key={index}>
+                    <td><code>{raw}</code></td>
+                    <td><code>{raw === NA ? NA : defang(raw)}</code></td>
+                    <td><code>{host}</code></td>
+                    <td>
+                      {entry
+                        ? `${display(entry.provider)} · reputation ${entry.reputation ?? NA} · pulses ${entry.pulse_count ?? NA}`
+                        : `${NO_RESULT} — not checked, by design`}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      <div className="report-subblock">
+        <h4 className="surface-title">Related findings</h4>
+        {urlSignals.length === 0 ? (
+          <EmptyLine>No URL-related deterministic signals were returned.</EmptyLine>
+        ) : (
+          <ul className="report-signal-list">
+            {urlSignals.map((signal, index) => <li key={`${signal.id}-${index}`}>{`${signalTitle(signal.id)} · ${signal.severity} · ${signal.evaluated ? `${signal.contribution} points` : NOT_CHECKED}`}</li>)}
+          </ul>
+        )}
+      </div>
+    </SectionShell>
+  );
+}
+
+export function AttachmentAnalysisSection({ bundle }: { bundle: InvestigationBundle }) {
+  const { attachments, report } = bundle;
+  const intelligence = report.intelligence;
+  const items = Array.isArray(attachments.items) ? attachments.items : [];
+  const related = report.signals.filter((signal) =>
+    ['attachment_type_mismatch', 'archive_attachment'].includes(signal.id),
+  );
+
+  return (
+    <SectionShell
+      id="report-section-attachments"
+      title="Attachment Analysis"
+      description="Part metadata and digests recorded during parsing."
+      note="Metadata inspection and digest lookup are not malware scanning. No attachment is opened, extracted or downloaded by this interface."
+    >
+      {items.length === 0 ? (
+        <EmptyLine>No attachment metadata was returned. This is not a malware verdict.</EmptyLine>
+      ) : (
+        <div className="table-scroll">
+          <table className="data-table">
+            <thead>
+              <tr><th scope="col">Part</th><th scope="col">Filename</th><th scope="col">Extension</th><th scope="col">Declared</th><th scope="col">Detected</th><th scope="col">Size</th><th scope="col">SHA-256</th><th scope="col">Decoded</th><th scope="col">Intelligence</th></tr>
+            </thead>
+            <tbody>
+              {items.map((item) => {
+                const entry = item.sha256 ? intelligence.hashes[item.sha256] : undefined;
+                return (
+                  <tr key={item.part_index}>
+                    <td>{item.part_index}</td>
+                    <td><code>{display(item.filename)}</code></td>
+                    <td>{fileExtension(item.filename)}</td>
+                    <td>{display(item.declared_content_type)}</td>
+                    <td>{display(item.detected_content_type)}</td>
+                    <td>{formatBytes(item.size_bytes)}</td>
+                    <td>{item.sha256 ? <code>{item.sha256}</code> : 'Digest unavailable — decoding failed'}</td>
+                    <td>{item.decode_ok ? 'Yes' : 'No'}</td>
+                    <td>{entry ? `${display(entry.provider)} · reputation ${entry.reputation ?? NA} · pulses ${entry.pulse_count ?? NA}` : `${NO_RESULT} — not a malware verdict`}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      <div className="report-subblock">
+        <h4 className="surface-title">Related findings</h4>
+        {related.length === 0 ? (
+          <EmptyLine>No attachment-related deterministic signals were returned.</EmptyLine>
+        ) : (
+          <ul className="report-signal-list">
+            {related.map((signal, index) => <li key={`${signal.id}-${index}`}>{`${signalTitle(signal.id)} · ${signal.severity} · ${signal.evaluated ? `${signal.contribution} points` : NOT_CHECKED}`}</li>)}
+          </ul>
+        )}
+      </div>
+    </SectionShell>
+  );
+}
+
+export function ThreatIntelligenceSection({ bundle }: { bundle: InvestigationBundle }) {
+  const intelligence = bundle.report.intelligence;
+  const entries = (values: Record<string, { provider?: string | null; reputation?: number | null; pulse_count?: number | null }>) =>
+    Object.entries(values || {});
+
+  const table = (title: string, values: ReturnType<typeof entries>) => (
+    <div className="report-subblock">
+      <h4 className="surface-title">{title}</h4>
+      {values.length === 0 ? (
+        <EmptyLine>No results were returned. This does not mean the indicator is benign.</EmptyLine>
+      ) : (
+        <div className="table-scroll">
+          <table className="data-table">
+            <thead>
+              <tr><th scope="col">Indicator</th><th scope="col">Provider</th><th scope="col">Reputation</th><th scope="col">Pulse count</th></tr>
+            </thead>
+            <tbody>
+              {values.map(([indicator, entry]) => (
+                <tr key={indicator}>
+                  <td><code>{indicator}</code></td>
+                  <td>{display(entry.provider)}</td>
+                  <td>{entry.reputation ?? 'No value returned'}</td>
+                  <td>{entry.pulse_count ?? 'No value returned'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+
+  return (
+    <SectionShell
+      id="report-section-intelligence"
+      title="Threat Intelligence"
+      description="Stored LevelBlue OTX observations. No frontend provider calls are made."
+      note="Reputation and pulse values are shown exactly as returned. Zero pulses or null values are not proof of benign status. Provider failures are never converted into malicious findings."
+    >
+      {table('Domain indicators', entries(intelligence.domains))}
+      {table('Hash indicators', entries(intelligence.hashes))}
+
+      <div className="report-subblock">
+        <h4 className="surface-title">Lookup status</h4>
+        {(intelligence.missing || []).length === 0 ? (
+          <EmptyLine>No provider failures or skipped lookups were recorded. This is not a clean bill of health.</EmptyLine>
+        ) : (
+          <ul className="report-status-list">
+            {intelligence.missing.map((item, index) => {
+              const state = providerState(item.reason, item.reason_label, item.reason_text);
+              return (
+                <li key={`${item.target}-${index}`}>
+                  <span className={`status-chip status-chip--waiting`}>{state.label}</span>
+                  <code>{item.target}</code>
+                  <span>{state.detail}</span>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+    </SectionShell>
+  );
+}
+
+export function DetectionFindingsSection({ bundle }: { bundle: InvestigationBundle }) {
+  const { report } = bundle;
+  const signals: Signal[] = Array.isArray(report.signals) ? report.signals : [];
+
+  return (
+    <SectionShell
+      id="report-section-findings"
+      title="Detection Findings"
+      description="Findings the deterministic engine recorded for this message."
+      note="Only counted findings change the score. A finding marked as not counted means the evidence could not be established, which is neither proof of guilt nor of safety. Severity and point values are exactly what the backend recorded."
+    >
+      {signals.length === 0 ? (
+        <EmptyLine>No deterministic signals were returned. The score is still authoritative for the stored evidence.</EmptyLine>
+      ) : (
+        <div className="table-scroll">
+          <table className="data-table">
+            <thead>
+              <tr><th scope="col">Finding</th><th scope="col">Severity</th><th scope="col">Status</th><th scope="col">Contribution</th><th scope="col">Explanation</th></tr>
+            </thead>
+            <tbody>
+              {signals.map((signal, index) => (
+                <tr key={`${signal.id}-${index}`}>
+                  <td><code>{signal.id}</code><span>{signalTitle(signal.id)}</span></td>
+                  <td>{display(signal.severity)}</td>
+                  <td>{signal.evaluated ? 'Counted in the score' : NOT_CHECKED}</td>
+                  <td>{signal.evaluated ? `${signal.contribution} points` : '0 points — not counted'}</td>
+                  <td>{display(signal.reason)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <p className="panel-note">Category, source rule identifier and timestamp are not returned per signal by the report endpoint.</p>
+    </SectionShell>
+  );
+}
+
+export function FinalAssessmentSection({ bundle }: { bundle: InvestigationBundle }) {
+  const { report, metadata, attachments } = bundle;
+  const intelligence = report.intelligence;
+  const signals: Signal[] = Array.isArray(report.signals) ? report.signals : [];
+  const evaluated = signals.filter((signal) => signal.evaluated);
+  const keyFindings = evaluated.filter((signal) => signal.contribution > 0).slice(0, 5);
+  const urlCount = Array.isArray(metadata.links) ? metadata.links.length : 0;
+  const attachmentCount = Array.isArray(attachments.items) ? attachments.items.length : 0;
+  const missingAuth = authenticationMissing(report.missing_evidence);
+  const providerFailures = Array.isArray(intelligence.missing) ? intelligence.missing.length : 0;
+  const narrative =
+    report.narrative_status === 'available' && report.narrative
+      ? report.narrative
+      : report.narrative_status === 'unavailable' || report.narrative_status === 'failed'
+        ? 'AI-generated narrative is currently unavailable. The deterministic investigation results are still available.'
+        : report.narrative_status === 'disabled'
+          ? 'AI-generated narrative is disabled for this deployment. The deterministic investigation results are still available.'
+          : 'No supplementary narrative was returned for this investigation.';
+
+  return (
+    <SectionShell
+      id="report-section-final"
+      title="Final Assessment & Analyst Recommendations"
+      description="Summary grounded only in stored deterministic results."
+      note="This is automated analysis, not a human analyst conclusion. No definitive phishing or malware verdict is issued by the backend."
+    >
+      <dl className="report-field-grid">
+        <Field label="Overall risk score" value={`${report.score} / 100`} />
+        <Field label="Risk band" value={`${report.risk_band} risk band`} />
+        <Field label="Evaluated signals" value={String(evaluated.length)} />
+        <Field label="Extracted URLs" value={String(urlCount)} />
+        <Field label="Attachments" value={String(attachmentCount)} />
+        <Field label="Provider lookup gaps" value={String(providerFailures)} />
+      </dl>
+
+      <div className="report-subblock">
+        <h4 className="surface-title">Key findings</h4>
+        {keyFindings.length === 0 ? (
+          <EmptyLine>No evaluated signals with positive contributions were returned.</EmptyLine>
+        ) : (
+          <ul className="report-signal-list">
+            {keyFindings.map((signal, index) => <li key={`${signal.id}-${index}`}>{`${signalTitle(signal.id)} · ${signal.severity} · ${signal.contribution} points`}</li>)}
+          </ul>
+        )}
+      </div>
+
+      <div className="report-subblock">
+        <h4 className="surface-title">Important limitations</h4>
+        <ul className="report-signal-list">
+          <li>Risk band is an automated score range, not a phishing verdict.</li>
+          <li>{missingAuth ? 'SPF, DKIM and DMARC outcomes could not be verified from uploaded headers.' : 'No authentication missing-evidence record was returned; this is not proof of authentication success.'}</li>
+          <li>Threat-intelligence results are advisory observations; absence of a result is not a clean verdict.</li>
+          <li>Attachment metadata inspection is not malware scanning.</li>
+        </ul>
+      </div>
+
+      <div className="report-subblock">
+        <h4 className="surface-title">Suggested analyst next steps</h4>
+        <ul className="report-signal-list">
+          {urlCount > 0 && <li>Review the extracted URLs manually in an isolated environment; this report does not visit them.</li>}
+          {attachmentCount > 0 && <li>Check attachment SHA-256 digests against an approved external sandbox; no malware scan is performed here.</li>}
+          {missingAuth && <li>Verify SPF, DKIM and DMARC at the real receiving mail gateway.</li>}
+          <li>Correlate the evidence UUID and digest with internal incident records before taking action.</li>
+        </ul>
+      </div>
+
+      <div className="report-subblock">
+        <h4 className="surface-title">Supplementary narrative</h4>
+        <p>{narrative}</p>
+      </div>
+    </SectionShell>
+  );
+}

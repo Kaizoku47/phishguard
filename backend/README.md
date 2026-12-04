@@ -2,17 +2,21 @@
 
 FastAPI service for the PHISHGUARD phishing investigation platform.
 
-> **Status: scaffolding.** This milestone delivers the application skeleton,
-> configuration and health endpoints. There is no email parsing, no phishing
-> analysis, no database schema, no AI agent and no authentication. Do not treat
-> this service as able to investigate anything yet.
+> **Status: Milestone 2.3.9 implementation.** The backend provides raw `.eml`
+> ingestion, streaming evidence storage, strict MIME parsing, deterministic
+> scoring, fixed-host threat intelligence, an optional supplementary NVIDIA NIM
+> narrative and report/delete/integrity endpoints. It has no application login
+> or bearer token and is intended for local single-user use. Five tables and
+> Alembic migrations are present. Authoritative design:
+> `PHISHGUARD-Milestone-2.3-Architecture-Design-Revision-5.2.2.md`, plus the
+> dated 2026-11-27 local-use authentication change record.
 
 ## Requirements
 
 | Tool | Version |
 |---|---|
 | Python | 3.12 or newer |
-| PostgreSQL | 16 (planned; **not used by this milestone**) |
+| PostgreSQL | 16 (required for integration tests and migrations) |
 
 ## Local setup
 
@@ -37,18 +41,14 @@ Settings come from the environment, optionally supplemented by a `.env` file in
 cp ../.env.example .env
 ```
 
-One value has no default and must be supplied:
-
-```bash
-openssl rand -hex 32      # use the output as PHISHGUARD_SECRET_KEY
-```
+No application token or signing secret is required. Optional provider keys are
+read only when their features are enabled, and they are held as `SecretStr`.
 
 The service refuses to start when:
 
-- `PHISHGUARD_SECRET_KEY` is missing or shorter than 16 characters;
-- the secret is still one of the documented placeholder strings;
 - `PHISHGUARD_CORS_ORIGINS` contains `*` or a non-http(s) URL;
-- `debug` is enabled while `environment=production`.
+- `debug` is enabled while `environment=production`;
+- the database password is still a documented placeholder outside tests.
 
 Secrets are held as `SecretStr`, so they do not appear in `repr()`, logs or
 exception output.
@@ -63,12 +63,24 @@ cd backend
 `--factory` is required: `create_app` builds a configured instance and opens no
 connection at import time, which is what keeps tests isolated.
 
+The command above binds to `127.0.0.1`. Do not change it to `0.0.0.0` for normal
+use. Disabling application authentication is safe only for the intended trusted
+local deployment. A LAN, public network or reverse proxy requires a separate
+security review and appropriate access controls.
+
+A central guard also rejects requests with untrusted Host authorities and
+untrusted browser `Origin` values on state-changing methods. Local non-browser
+clients that omit `Origin` still work when the Host is valid.
+
 | Endpoint | Purpose |
 |---|---|
-| `GET /health` | Liveness and dependency health |
-| `GET /api/v1/health` | The same check inside the versioned API |
-| `GET /docs` | OpenAPI UI (interactive) |
-| `GET /openapi.json` | Machine-readable schema |
+| `GET /health`, `GET /ready`, `GET /api/v1/health` | Liveness and readiness |
+| `POST /api/v1/emails` | Raw `message/rfc822` upload |
+| `GET /api/v1/emails/{id}/metadata`, `.../attachments` | Parsed metadata and attachment summaries |
+| `GET /api/v1/emails/{id}/integrity` | Evidence presence and digest verification |
+| `DELETE /api/v1/emails/{id}` | Tombstone deletion with retained audit event |
+| `GET /api/v1/emails/{id}/report` | Deterministic report plus supplementary narrative |
+| `GET /docs`, `GET /openapi.json` | OpenAPI documentation |
 
 Example response:
 
@@ -81,13 +93,13 @@ Example response:
 }
 ```
 
-`checks` is empty because no dependency is wired up yet. It is reported
-explicitly rather than omitted, so "no dependencies configured" is never
-mistaken for "all dependencies healthy".
+The readiness endpoint checks the database when one is configured. Liveness
+remains dependency-free.
 
 ## Tests
 
-Tests run without PostgreSQL, Redis or network access.
+Unit tests need no external services. Integration tests use the isolated
+`phishguard_test` database on `127.0.0.1:5434`; see `docs/DATABASE.md`.
 
 ```bash
 cd backend
@@ -96,8 +108,8 @@ cd backend
 .venv/bin/python -m pytest -m "not integration"
 ```
 
-The suite sets its own throwaway `PHISHGUARD_SECRET_KEY` through
-`[tool.pytest.ini_options] env`, so it does not depend on your shell.
+The suite uses a throwaway test environment and does not depend on a local
+`.env` or shell credentials.
 
 ## Linting and formatting
 
@@ -123,24 +135,31 @@ backend/
 │   │   ├── config.py      # pydantic-settings configuration
 │   │   ├── exceptions.py  # domain error types
 │   │   └── logging.py     # log setup with credential redaction
-│   ├── db/session.py      # async engine and session factory
-│   ├── models/base.py     # ORM models (empty for now)
-│   ├── schemas/health.py  # response models
-│   └── services/health.py # health logic, framework-independent
+│   ├── db/                # async engine, session, Alembic environment
+│   ├── models/            # five ORM models plus declarative base
+│   ├── schemas/           # request and response models
+│   └── services/
+│       ├── ingestion.py   # two-transaction upload sequence
+│       ├── email/         # strict MIME parser and limits
+│       ├── evidence/      # filesystem storage and integrity (store.py)
+│       └── analysis/      # signals, score, intel adapters, NIM agent
+├── alembic/versions/      # migration chain
+├── scripts/               # operator commands
 ├── tests/
-└── pyproject.toml
+├── pyproject.toml
+└── requirements.lock.txt  # CI-pinned dependency closure
 ```
 
 ### The framework boundary
 
 `app/services/` holds business logic and imports no web framework. `app/api/`
-translates HTTP into calls on those services. This is deliberate: the analysis
-engine will later run inside a worker process, reusing the same service code
-without a rewrite.
+translates HTTP into calls on those services. Ingestion, parsing, scoring and
+the optional agent run inline in the single supported process with one uvicorn
+worker; no Redis, Celery, broker or background job system exists.
 
 ## Dependency versions
 
-Installed and verified against Python 3.12.3 on 2026-11-06:
+Resolved versions pinned in `requirements.lock.txt` for Python 3.12:
 
 | Package | Version |
 |---|---|
@@ -150,22 +169,33 @@ Installed and verified against Python 3.12.3 on 2026-11-06:
 | pydantic-settings | 2.16.2 |
 | SQLAlchemy | 2.0.57 |
 | uvicorn | 0.54.0 |
-| pytest | 8.4.2 |
+| pytest | 9.2.0 |
 | pytest-cov | 7.1.0 |
 | pytest-asyncio | 1.4.1.post1 |
 | pytest-env | 1.8.5 |
 | httpx | 0.28.1 |
 | ruff | 0.17.4 |
 
-`pyproject.toml` declares ranges rather than exact pins so security patches
-flow in; this table records what was actually resolved.
+`pyproject.toml` declares compatible ranges; `requirements.lock.txt` records the
+exact resolved versions used by CI. Installation is from the lockfile so
+builds are reproducible.
 
-## Known limitations
+## Known limitations and implementation details
 
-- No database is connected. `app/db/session.py` defines an engine factory but
-  nothing calls it, and there are no models or migrations.
-- No authentication or authorization. Do not expose this service beyond
-  localhost.
+- The supported deployment is one process with one worker. Parsing occupies
+  that worker; concurrency is bounded by an in-process semaphore.
+- `original_filename` on `email_evidence` is currently unused. The raw-body
+  upload contract supplies no trustworthy client filename, and logging
+  filenames is prohibited by the architecture log allow-list.
+- Evidence publication uses `os.link` plus unlink rather than `os.replace`.
+  This is atomic, fails if a destination already exists, and can be anchored to
+  a validated no-follow directory descriptor; it cannot silently overwrite
+  evidence.
+- Risk-band cut-offs (25/50/80) and the additional analysis-result index are
+  implementation details, not formal architecture requirements.
+- `pip-audit` cannot assess the local `phishguard-backend` distribution because
+  it is not published on PyPI. It audits the resolved third-party closure only.
+- Application container images and image scanning are deferred.
 - `uvicorn --reload` is for development only.
 - A Starlette deprecation warning about `httpx` appears in test output; it comes
   from the test client and does not affect runtime behaviour.

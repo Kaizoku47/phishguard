@@ -34,7 +34,6 @@ FIXTURES = Path(__file__).parent / "fixtures" / "eml"
 
 def parser_settings(**overrides: object) -> Settings:
     base: dict[str, object] = {
-        "PHISHGUARD_SECRET_KEY": "test-secret-key-value",
         "PHISHGUARD_CORS_ORIGINS": [],
     }
     base.update(overrides)
@@ -225,6 +224,71 @@ def test_an_unknown_body_transfer_encoding_is_undecodable() -> None:
 
     assert result.text_body is None
     assert result.body_decode_status == BODY_DECODE_UNDECODABLE
+
+
+def _mixed_body_message(parts: list[tuple[bytes, bytes]]) -> bytes:
+    header = (
+        b"From: Alice <alice@example.com>\r\n"
+        b"Subject: Mixed body decoding\r\n"
+        b"MIME-Version: 1.0\r\n"
+        b'Content-Type: multipart/alternative; boundary="MIX"\r\n\r\n'
+    )
+    body = b"".join(
+        b"--MIX\r\n" + headers + b"\r\n" + payload + b"\r\n" for headers, payload in parts
+    )
+    return header + body + b"--MIX--\r\n"
+
+
+def test_a_valid_body_survives_another_malformed_body() -> None:
+    valid = base64.b64encode(b"reliable http://good.example/path").decode("ascii")
+    raw = _mixed_body_message(
+        [
+            (
+                b"Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n",
+                valid.encode("ascii"),
+            ),
+            (
+                b"Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n",
+                b"bad!!!",
+            ),
+        ]
+    )
+
+    result = parse_email(raw)
+
+    assert result.body_decode_status == BODY_DECODE_MALFORMED
+    assert result.text_body is not None
+    assert "reliable http://good.example/path" in result.text_body
+    assert any("good.example" in str(link) for link in result.links)
+    assert "bad!!!" not in (result.text_body or "")
+
+
+def test_undecodable_has_precedence_over_malformed_and_ok() -> None:
+    valid = base64.b64encode(b"still readable").decode("ascii")
+    raw = _mixed_body_message(
+        [
+            (
+                b"Content-Type: text/plain; charset=utf-8\r\n"
+                b"Content-Transfer-Encoding: x-pg-unknown\r\n",
+                b"cannot decode",
+            ),
+            (
+                b"Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n",
+                b"bad!!!",
+            ),
+            (
+                b"Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n",
+                valid.encode("ascii"),
+            ),
+        ]
+    )
+
+    result = parse_email(raw)
+
+    assert result.body_decode_status == BODY_DECODE_UNDECODABLE
+    assert result.text_body is not None and "still readable" in result.text_body
+    assert "cannot decode" not in result.text_body
+    assert "bad!!!" not in result.text_body
 
 
 # ---------------------------------------------------------------------------
@@ -778,7 +842,6 @@ def test_the_deadline_is_a_monitor_and_does_not_terminate_parsing(
 def test_settings_expose_additive_parser_limits() -> None:
     settings = Settings(
         _env_file=None,
-        PHISHGUARD_SECRET_KEY="test-secret-key-value",
         PHISHGUARD_CORS_ORIGINS=[],
     )
 
