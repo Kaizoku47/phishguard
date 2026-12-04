@@ -13,7 +13,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from app.core.config import SYNTHETIC_TEST_TOKEN, Settings
+from app.core.config import Settings
 from app.core.exceptions import EvidenceStorageError
 from app.services import ingestion as ingestion_module
 from app.services.evidence import EvidenceStore, EvidenceWriter
@@ -23,8 +23,6 @@ from app.services.evidence.store import EvidenceError
 def _settings(root: Path) -> Settings:
     return Settings(
         _env_file=None,
-        PHISHGUARD_SECRET_KEY="test-secret-key-value",
-        PHISHGUARD_API_TOKEN=SYNTHETIC_TEST_TOKEN,
         PHISHGUARD_EVIDENCE_ROOT=str(root),
     )
 

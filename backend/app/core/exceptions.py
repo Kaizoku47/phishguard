@@ -20,10 +20,6 @@ class NotFoundError(PhishGuardError):
     """A requested resource does not exist."""
 
 
-class AuthenticationRequiredError(PhishGuardError):
-    """No valid bearer token was supplied."""
-
-
 class PayloadTooLargeError(PhishGuardError):
     """The uploaded message exceeds the configured byte cap."""
 

@@ -1,4 +1,4 @@
-"""Unit tests for authenticated email endpoints A4-A9.
+"""Unit tests for local email endpoints A4-A9.
 
 These tests never connect to PostgreSQL and never write to the real evidence
 directory. The database and startup recovery are stubbed at the application
@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 from app.api.v1 import emails as emails_module
-from app.core.config import SYNTHETIC_TEST_TOKEN, Settings
+from app.core.config import Settings
 from app.main import create_app
 from fastapi.testclient import TestClient
 
@@ -20,8 +20,6 @@ from fastapi.testclient import TestClient
 def _settings(root: Path, max_upload_bytes: int = 1024 * 1024) -> Settings:
     return Settings(
         _env_file=None,
-        PHISHGUARD_SECRET_KEY="test-secret-key-value",
-        PHISHGUARD_API_TOKEN=SYNTHETIC_TEST_TOKEN,
         PHISHGUARD_EVIDENCE_ROOT=str(root),
         PHISHGUARD_MAX_UPLOAD_BYTES=max_upload_bytes,
     )
@@ -47,60 +45,10 @@ def make_client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     return factory
 
 
-def _headers(token: str = SYNTHETIC_TEST_TOKEN) -> dict[str, str]:
-    return {"Authorization": f"Bearer {token}"}
-
-
-def test_missing_token_returns_fixed_401(make_client) -> None:
-    with make_client() as client:
-        response = client.post(
-            "/api/v1/emails", content=b"x", headers={"Content-Type": "message/rfc822"}
-        )
-
-    assert response.status_code == 401
-    assert response.json() == {"detail": "Authentication required."}
-    assert response.headers["www-authenticate"] == "Bearer"
-    assert SYNTHETIC_TEST_TOKEN not in response.text
-
-
-def test_wrong_scheme_and_wrong_token_return_identical_401(make_client) -> None:
-    with make_client() as client:
-        wrong_scheme = client.post(
-            "/api/v1/emails",
-            content=b"x",
-            headers={
-                "Authorization": f"Basic {SYNTHETIC_TEST_TOKEN}",
-                "Content-Type": "message/rfc822",
-            },
-        )
-        wrong_token = client.post(
-            "/api/v1/emails",
-            content=b"x",
-            headers=_headers("x" * 40) | {"Content-Type": "message/rfc822"},
-        )
-
-    assert wrong_scheme.status_code == wrong_token.status_code == 401
-    assert wrong_scheme.json() == wrong_token.json() == {"detail": "Authentication required."}
-    assert wrong_scheme.headers["www-authenticate"] == "Bearer"
-    assert wrong_token.headers["www-authenticate"] == "Bearer"
-
-
-def test_query_parameter_token_is_rejected(make_client) -> None:
-    with make_client() as client:
-        response = client.post(
-            "/api/v1/emails?token=" + SYNTHETIC_TEST_TOKEN,
-            content=b"x",
-            headers=_headers() | {"Content-Type": "message/rfc822"},
-        )
-
-    assert response.status_code == 401
-    assert response.json() == {"detail": "Authentication required."}
-
-
 def test_wrong_content_type_returns_415(make_client) -> None:
     with make_client() as client:
         response = client.post(
-            "/api/v1/emails", content=b"x", headers=_headers() | {"Content-Type": "text/plain"}
+            "/api/v1/emails", content=b"x", headers={"Content-Type": "text/plain"}
         )
 
     assert response.status_code == 415
@@ -123,7 +71,7 @@ def test_missing_content_type_is_accepted(make_client, monkeypatch: pytest.Monke
 
     monkeypatch.setattr(emails_module, "ingest_message", fake_ingest)
     with make_client() as client:
-        response = client.post("/api/v1/emails", content=b"body", headers=_headers())
+        response = client.post("/api/v1/emails", content=b"body")
 
     assert response.status_code == 201
     assert called["content_type"] is None
@@ -135,7 +83,7 @@ def test_oversized_upload_is_rejected_before_database(make_client, tmp_path: Pat
         response = client.post(
             "/api/v1/emails",
             content=b"x" * 11,
-            headers=_headers() | {"Content-Type": "message/rfc822"},
+            headers={"Content-Type": "message/rfc822"},
         )
 
     assert response.status_code == 413
@@ -147,7 +95,7 @@ def test_empty_upload_is_rejected(make_client) -> None:
         response = client.post(
             "/api/v1/emails",
             content=b"",
-            headers=_headers() | {"Content-Type": "message/rfc822"},
+            headers={"Content-Type": "message/rfc822"},
         )
 
     assert response.status_code == 422
@@ -158,3 +106,14 @@ def test_health_endpoints_remain_public(make_client) -> None:
     with make_client() as client:
         assert client.get("/health").status_code == 200
         assert client.get("/api/v1/health").status_code == 200
+
+
+def test_stale_authorization_header_is_not_required_or_rejected(make_client) -> None:
+    """Local endpoints ignore obsolete bearer headers instead of 401/403."""
+    stale = {"Authorization": "Bearer stale-local-token"}
+    with make_client() as client:
+        without = client.get("/api/v1/emails/not-a-uuid/report")
+        with_header = client.get("/api/v1/emails/not-a-uuid/report", headers=stale)
+
+    assert without.status_code == with_header.status_code == 422
+    assert without.json() == with_header.json() == {"detail": "Request could not be processed."}

@@ -677,7 +677,6 @@ def test_the_settings_reject_a_dangerous_evidence_root() -> None:
     with pytest.raises(ValueError, match="home directory"):
         Settings(
             _env_file=None,
-            PHISHGUARD_SECRET_KEY="test-secret-key-value",
             PHISHGUARD_CORS_ORIGINS=[],
             PHISHGUARD_EVIDENCE_ROOT=str(Path.home()),
         )
@@ -687,7 +686,6 @@ def test_the_settings_accept_a_safe_evidence_root(tmp_path: Path) -> None:
     """An ordinary root is accepted."""
     settings = Settings(
         _env_file=None,
-        PHISHGUARD_SECRET_KEY="test-secret-key-value",
         PHISHGUARD_CORS_ORIGINS=[],
         PHISHGUARD_EVIDENCE_ROOT=str(tmp_path / "evidence"),
     )
