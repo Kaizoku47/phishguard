@@ -36,12 +36,20 @@ EVENT_UPLOADED = "uploaded"
 EVENT_DELETED = "deleted"
 EVENT_INTEGRITY_FAILURE = "integrity_failure"
 EVENT_REPARSE_COMPLETED = "reparse_completed"
+# Mailbox ingestion. These record that the poller saw something it did not
+# store, so a skipped message can never disappear without a trace.
+EVENT_MAILBOX_MESSAGE_SKIPPED = "mailbox_message_skipped"
+EVENT_MAILBOX_UIDVALIDITY_CHANGED = "mailbox_uidvalidity_changed"
+EVENT_MAILBOX_POLL_COMPLETED = "mailbox_poll_completed"
 
 AUDIT_EVENT_TYPES: tuple[str, ...] = (
     EVENT_UPLOADED,
     EVENT_DELETED,
     EVENT_INTEGRITY_FAILURE,
     EVENT_REPARSE_COMPLETED,
+    EVENT_MAILBOX_MESSAGE_SKIPPED,
+    EVENT_MAILBOX_UIDVALIDITY_CHANGED,
+    EVENT_MAILBOX_POLL_COMPLETED,
 )
 
 
