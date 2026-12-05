@@ -209,7 +209,8 @@ def test_oauth2_sends_an_xoauth2_bearer_payload(monkeypatch: pytest.MonkeyPatch)
     mechanism = live.commands[0][1]
     payload = live.commands[0][2]
     assert mechanism == "XOAUTH2"
-    assert payload == "user=analyst@example.com\x01auth=Bearer synthetic-access-token-not-real\x01\x01"
+    expected = "user=analyst@example.com\x01auth=Bearer synthetic-access-token-not-real\x01\x01"
+    assert payload == expected
     assert live.login_args is None
 
 
