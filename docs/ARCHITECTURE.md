@@ -481,3 +481,27 @@ Two rules the wording follows:
 
 Signals keep a fixed English title per id in the report UI, so a user sees
 "Sender domain registered in the last 30 days" rather than `newly_registered_domain`.
+
+## 16.2 Dated change record — 2026-12-04: Tier 2 remainder and bounded DNS
+
+**Tier 2 disposition (owner decision).** Of the three Tier 2 items, domain age
+(RDAP) and URL reputation (OTX URL indicator) shipped in the online-evidence
+record above. The third — trusted auth-results ingestion — stays deferred by
+owner decision: PHISHGUARD has no delivery path that makes an
+`Authentication-Results` header trustworthy. An analyst uploads a raw `.eml`, so
+every such header in it is attacker-controlled; trusting an allow-listed
+`authserv-id` name alone would still be forgeable. Lifting the deferral needs a
+signed relay header (HMAC from the operator's mail server) or an IMAP ingestion
+path, and that delivery decision has not been made. Until then
+`auth_results_unverifiable` stays unevaluated and `auth:spf_dkim_dmarc` stays
+listed as missing evidence, and no SPF/DKIM/DMARC pass-or-fail claim is ever
+scored from message content.
+
+**F-07 closed: bounded DNS.** `intel._validate_dns` called `socket.getaddrinfo`
+inline, and a hung nameserver could hold the request open past every other
+deadline. Resolution now runs on a two-thread pool and the caller waits at most
+`PHISHGUARD_INTEL_TIMEOUT_SECONDS`; a late answer is discarded, never used, and
+`provider_timeout` is recorded. The underlying call cannot be cancelled from
+Python, so the stall is bounded for the request, not eliminated for the thread.
+Covered by a regression test that fails on the unbounded path.
+

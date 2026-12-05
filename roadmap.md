@@ -239,7 +239,7 @@ manual browser acceptance is claimed.
 | F-02 frontend Git delivery | BLOCKED | 44 frontend files untracked; owner authorization required |
 | F-03 frontend CI activation | BLOCKED | Depends on F-02 |
 | F-04 CORS DELETE | DEFERRED | No current cross-origin DELETE requirement |
-| F-07 bounded intel DNS | DEFERRED | `getaddrinfo` not bounded by request deadline; documented follow-up |
+| F-07 bounded intel DNS | COMPLETE | Closed 2026-12-04: resolution runs on a bounded pool and the caller waits at most `PHISHGUARD_INTEL_TIMEOUT_SECONDS`; late answers are discarded. Architecture §16.2; regression test fails on the unbounded path |
 | F-08 `original_filename` | DEFERRED | No trusted source from raw `.eml`; current null behavior preserved |
 | F-11 deployed headers / HSTS | DEFERRED | Requires real HTTPS termination layer |
 | F-16 container images / image scanning | DEFERRED | Architecture §16.9 defers application containers |
@@ -329,7 +329,7 @@ Priorities: CRITICAL blocks release or evidence integrity; HIGH blocks acceptanc
 |---|---|---|---|---|---|---|
 | R-01 | Deliver `frontend/` through Git | BLOCKED | CRITICAL | Owner authorization | All 44 intended frontend files tracked; no `node_modules`, `dist`, `.env`, caches or `tsbuildinfo` staged | `git status --short`; `git ls-files frontend`; review proposed manifest |
 | R-02 | Activate frontend CI after delivery | BLOCKED | HIGH | R-01 | Frontend job runs npm ci, tests, tsc, build, audit; guard reports tracked state | GitHub Actions run; local guard tests already pass |
-| R-03 | Record dispositions for F-04, F-07, F-08 | NEEDS REVIEW | MEDIUM | Owner review | Each finding marked accepted, deferred with rationale, or scheduled | Review finding matrix and owner decision note |
+| R-03 | Record dispositions for F-04, F-07, F-08 | NEEDS REVIEW | MEDIUM | Owner review (F-07 closed 2026-12-04) | Each finding marked accepted, deferred with rationale, or scheduled | Review finding matrix and owner decision note |
 | R-04 | Confirm F-10 architecture amendment | COMPLETE | LOW | None | §7.3, §9.1, §9.6 and §20.3 describe descriptor-anchored no-overwrite publication; revision number unchanged | Architecture diff and final hash in F-10 review package |
 | R-05 | Maintain reproducible source archive | COMPLETE | MEDIUM | None | `--repo-root` supported; default root derived from script; deterministic hashes; required files included | `backend/scripts/build_source_archive.py`; 4 packaging tests |
 | R-06 | Confirm evidence lifecycle semantics | COMPLETE | HIGH | None | Streaming write, re-read verification, tombstone-first deletion, post-commit unlink, orphan retention verified | Source inspection; evidence store and integration tests |
@@ -367,7 +367,7 @@ Priorities: CRITICAL blocks release or evidence integrity; HIGH blocks acceptanc
 | R-28 | Final acceptance checklist | NOT STARTED | HIGH | R-25, R-26, R-27 | Every Definition of Done item satisfied or explicitly waived by owner | Signed checklist |
 | R-29 | Release notes | NOT STARTED | MEDIUM | R-28 | Capabilities, known limits, setup steps and verification evidence recorded | Release-note review |
 | R-30 | Define tag/release criteria | NOT STARTED | HIGH | Owner approval | Clear criteria for version tag; no Git action taken in roadmap | Document review |
-| R-31 | Decide deferred findings | NEEDS REVIEW | MEDIUM | Owner review | F-04, F-07, F-08, F-11, F-16 accepted or scheduled | Decision record |
+| R-31 | Decide deferred findings | NEEDS REVIEW | MEDIUM | Owner review (F-07 closed; trusted auth-results ingestion deferred by owner 2026-12-04, architecture §16.2) | F-04, F-07, F-08, F-11, F-16 accepted or scheduled | Decision record |
 | R-32 | Production deployment decision | NOT STARTED | CRITICAL | Real infrastructure, owner approval | Separate authorization; not part of source release | Deployment checklist, not executed here |
 | R-33 | Prepare owner-only Git delivery plan | IN PROGRESS | HIGH | R-01 | Proposed manifest and commands available; no `git add` or commit performed | Delivery-readiness package |
 | R-34 | Remove application-level bearer authentication | COMPLETE | HIGH | Owner approval | Auth module/dependency/handler/config/bootstrap script and auth-only tests removed; frontend opens without login; localhost binding, CORS, headers, upload, parser, SSRF and evidence controls unchanged; dated architecture record added | Backend 622 tests, frontend 98 tests, Ruff/format, tsc, build, alembic check, pip-audit and npm audit executed here; source inspection |
