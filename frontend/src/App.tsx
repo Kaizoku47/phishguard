@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import NeuralCore from './components/NeuralCore';
 import InvestigationLookup from './components/report/InvestigationLookup';
+import MailboxInbox from './components/report/MailboxInbox';
 import ReportView from './components/report/ReportView';
 import FullReportPage from './components/report/FullReportPage';
 import InvestigationReportCard from './components/report/InvestigationReportCard';
@@ -66,6 +67,7 @@ function App() {
   const [navOpen, setNavOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [lookupKey, setLookupKey] = useState(0);
+  const [inboxOpen, setInboxOpen] = useState(false);
   const [fullReportOpen, setFullReportOpen] = useState(false);
 
   const fileInput = useRef<HTMLInputElement>(null);
@@ -604,6 +606,25 @@ function App() {
                   </p>
                 </div>
               )}
+
+              <details
+                className="advanced-lookup"
+                onToggle={(event) => setInboxOpen(event.currentTarget.open)}
+              >
+                <summary>Stored investigations</summary>
+                {/* Mounted only while expanded, so an untouched page never
+                    issues a list request (and keeps the upload flow's call
+                    count unchanged). */}
+                {inboxOpen && (
+                  <MailboxInbox
+                    refreshKey={lookupKey}
+                    disabled={busy}
+                    onSelect={(uuid) => {
+                      void report.load(uuid);
+                    }}
+                  />
+                )}
+              </details>
 
               <details className="advanced-lookup">
                 <summary>Advanced: retrieve an existing evidence UUID</summary>
