@@ -19,12 +19,18 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.core.exceptions import NotFoundError
-from app.models import AnalysisResult, EmailAttachment, ParsedEmail
+from app.models import AnalysisResult, EmailAttachment, EmailEvidence, ParsedEmail
 from app.models.analysis_result import NARRATIVE_DISABLED, NARRATIVE_UNAVAILABLE
+from app.models.email_evidence import SOURCE_UPLOAD
 from app.services.analysis.agent import AgentContext, investigate
 from app.services.analysis.intel import collect_intelligence
 from app.services.analysis.score import ScoreResult, build_score_result
-from app.services.analysis.signals import evaluate_intelligence_signals, evaluate_signals
+from app.services.analysis.signals import (
+    evaluate_intelligence_signals,
+    evaluate_signals,
+    verified_auth_signals,
+)
+from app.services.mailbox.trusted import evaluate as evaluate_trusted_auth
 
 SessionFactory = async_sessionmaker[Any]
 
@@ -96,6 +102,12 @@ async def analyse_and_persist(
         )
         if parsed is None:
             raise NotFoundError
+        evidence_source = (
+            await session.scalar(
+                select(EmailEvidence.source).where(EmailEvidence.id == evidence_id)
+            )
+            or SOURCE_UPLOAD
+        )
         attachments = list(
             (
                 await session.execute(
@@ -107,6 +119,17 @@ async def analyse_and_persist(
 
     resolved_settings = settings or get_settings()
     signals = evaluate_signals(parsed_snapshot, attachment_snapshots)
+    # Verified authentication results replace the always-unevaluated signal.
+    # The check is cheap and pure, so it runs on the event loop.
+    auth = evaluate_trusted_auth(
+        parsed_snapshot.headers,
+        resolved_settings.trusted_authserv_ids,
+        source=evidence_source,
+    )
+    auth_signals = verified_auth_signals(auth)
+    if auth_signals:
+        signals = [signal for signal in signals if signal.id != "auth_results_unverifiable"]
+        signals = [*signals, *auth_signals]
     intelligence = await asyncio.to_thread(
         collect_intelligence,
         parsed_snapshot,

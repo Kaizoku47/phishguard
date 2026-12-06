@@ -36,6 +36,7 @@ from app.core.request_guard import local_request_guard
 from app.db.session import create_engine, create_session_factory, dispose_engine
 from app.services.evidence import EvidenceStore
 from app.services.ingestion import run_startup_recovery
+from app.services.mailbox.poller import MailboxPoller
 
 logger = logging.getLogger(__name__)
 
@@ -96,10 +97,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # removes orphan evidence files.
     await run_startup_recovery(settings, app.state.evidence_store, app.state.session_factory)
 
+    # Optional mailbox ingestion. It never blocks startup: the first cycle runs
+    # in the background, and a failed connection is retried on the next tick.
+    app.state.mailbox_poller = MailboxPoller(
+        settings,
+        app.state.evidence_store,
+        app.state.session_factory,
+        app.state.upload_semaphore,
+    )
+    app.state.mailbox_poller.start()
+
     logger.info("service starting: %s", settings.service_name)
     try:
         yield
     finally:
+        await app.state.mailbox_poller.stop()
         await dispose_engine(engine)
         logger.info("service stopping: %s", settings.service_name)
 

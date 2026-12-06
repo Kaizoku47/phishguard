@@ -43,6 +43,11 @@ EXPECTED_WEIGHTS = {
     "recently_registered_domain": 12,
     "benign_list_unsubscribe": -15,
     "benign_domain_whitelisted": -20,
+    # Verified authentication failures (mailbox ingestion only).
+    "dmarc_fail": 25,
+    "spf_fail": 5,
+    "dkim_fail": 5,
+    "auth_results_verified": 0,
 }
 
 

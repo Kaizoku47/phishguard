@@ -111,6 +111,28 @@ export interface EmailStatus {
   deleted_at?: string | null;
 }
 
+export interface EmailListItem {
+  id: string;
+  subject?: string | null;
+  from_address?: string | null;
+  from_display_name?: string | null;
+  to_addresses?: string[] | null;
+  received_at?: string | null;
+  status: string;
+  source: string;
+  score?: number | null;
+  risk_band?: string | null;
+  /** 'verified' only when authentication came from a trusted mailbox. */
+  auth_status: string;
+}
+
+export interface EmailListResponse {
+  items: EmailListItem[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
 export interface IntegrityStatus {
   evidence_present: boolean;
   verified: boolean | null;
