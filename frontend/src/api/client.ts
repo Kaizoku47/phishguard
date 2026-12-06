@@ -4,6 +4,8 @@ import type {
   EmailStatus,
   IntegrityStatus,
   InvestigationBundle,
+  MailboxConnectRequest,
+  MailboxStatus,
   ParsedMetadata,
   PdfDownload,
   Report,
@@ -96,6 +98,49 @@ async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
 
 function endpoint(path: string, uuid: string): string {
   return `/api/v1/emails/${encodeURIComponent(uuid)}${path}`;
+}
+
+async function postJson<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      credentials: 'omit',
+      body: JSON.stringify(body),
+      signal,
+    });
+  } catch (error) {
+    if (signal?.aborted || (error instanceof DOMException && error.name === 'AbortError')) {
+      throw error;
+    }
+    throw new ApiError('network', null, 'Network error. Confirm the local API is running and retry.');
+  }
+
+  const payload: unknown = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new ApiError(
+      kindForStatus(response.status),
+      response.status,
+      detailFromBody(payload, `Request failed (HTTP ${response.status}).`),
+    );
+  }
+  return payload as T;
+}
+
+export function fetchMailboxStatus(signal?: AbortSignal): Promise<MailboxStatus> {
+  return getJson<MailboxStatus>('/api/v1/mailbox/status', signal);
+}
+
+export function connectMailbox(
+  request: MailboxConnectRequest,
+  signal?: AbortSignal,
+): Promise<MailboxStatus> {
+  return postJson<MailboxStatus>('/api/v1/mailbox/connect', request, signal);
+}
+
+export function disconnectMailbox(signal?: AbortSignal): Promise<{ connected: boolean }> {
+  return postJson<{ connected: boolean }>('/api/v1/mailbox/disconnect', {}, signal);
 }
 
 export function fetchEmailList(

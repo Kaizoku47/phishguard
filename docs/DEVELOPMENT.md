@@ -268,6 +268,20 @@ Notes for operators:
 - The manual, end-to-end checklist lives in
   [MAILBOX-CHECKLIST.md](MAILBOX-CHECKLIST.md).
 
+### Connecting from the web UI
+
+An operator does not have to edit `.env`. Open the workspace, expand
+"Connect a mailbox" and enter the mail server, address and app password. The
+backend proves the login with one IMAPS connection, then stores it in
+`$XDG_CONFIG_HOME/phishguard/mailbox.json` (override with
+`PHISHGUARD_MAILBOX_CREDENTIALS_PATH`), mode `0600`, outside the repository, and
+starts polling without a restart. `Disconnect` deletes that file and stops the
+poller.
+
+The file holds the password in clear text, the same trust level as `.env`; it is
+not a vault. Values in `.env` still apply when no stored file exists, and a
+stored file overrides them at startup.
+
 ## 9. Third-party skills and licensing
 
 `.opencode/` contains a working OpenCode and ECC configuration, including skill

@@ -23,6 +23,7 @@ import {
 import NeuralCore from './components/NeuralCore';
 import InvestigationLookup from './components/report/InvestigationLookup';
 import MailboxInbox from './components/report/MailboxInbox';
+import MailboxConnection from './components/report/MailboxConnection';
 import ReportView from './components/report/ReportView';
 import FullReportPage from './components/report/FullReportPage';
 import InvestigationReportCard from './components/report/InvestigationReportCard';
@@ -68,6 +69,7 @@ function App() {
   const [copied, setCopied] = useState(false);
   const [lookupKey, setLookupKey] = useState(0);
   const [inboxOpen, setInboxOpen] = useState(false);
+  const [mailboxOpen, setMailboxOpen] = useState(false);
   const [fullReportOpen, setFullReportOpen] = useState(false);
 
   const fileInput = useRef<HTMLInputElement>(null);
@@ -606,6 +608,18 @@ function App() {
                   </p>
                 </div>
               )}
+
+              <details
+                className="advanced-lookup"
+                onToggle={(event) => setMailboxOpen(event.currentTarget.open)}
+              >
+                <summary>Connect a mailbox</summary>
+                {/* Mounted on first expand only: an idle page makes no extra
+                    request, which keeps the upload flow's behaviour identical. */}
+                {mailboxOpen && (
+                  <MailboxConnection onChanged={() => setLookupKey((value) => value + 1)} />
+                )}
+              </details>
 
               <details
                 className="advanced-lookup"

@@ -339,6 +339,11 @@ class Settings(BaseSettings):
     mailbox_timeout_seconds: Annotated[int, Field(ge=1, le=120)] = Field(
         default=20, validation_alias="PHISHGUARD_MAILBOX_TIMEOUT_SECONDS"
     )
+    # Where a mailbox connected from the UI stores its credentials. Outside the
+    # repository, 0600. Unset means the default XDG location.
+    mailbox_credentials_path: Path | None = Field(
+        default=None, validation_alias="PHISHGUARD_MAILBOX_CREDENTIALS_PATH"
+    )
 
     @property
     def trusted_authserv_ids(self) -> tuple[str, ...]:

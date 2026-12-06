@@ -2180,3 +2180,28 @@ button.close-nav {
   font-variant-numeric: tabular-nums;
   color: var(--ice);
 }
+
+/* -- Mailbox connection form ----------------------------------------------- */
+
+.mailbox-connect {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  margin-top: var(--space-3);
+}
+
+.mailbox-connect__form {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: var(--space-2);
+  max-width: 46ch;
+}
+
+.mailbox-connect__form .btn {
+  justify-self: start;
+  margin-top: var(--space-2);
+}
+
+.mailbox-connect .field-hint {
+  max-width: 62ch;
+}
