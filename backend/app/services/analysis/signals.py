@@ -441,8 +441,9 @@ def lookalike_sender_domain_signal(parsed: Any, attachments: Any = None) -> Sign
 def auth_results_unverifiable_signal(parsed: Any = None, attachments: Any = None) -> Signal:
     """Always emit an unevaluated authentication signal.
 
-    The uploaded header is never parsed or interpreted. Its presence or absence
-    proves nothing because the uploader controls it.
+    Used for every message that does not carry *verified* authentication
+    evidence. An uploaded header is never parsed or interpreted: its presence or
+    absence proves nothing because the uploader controls it.
     """
     return Signal(
         id="auth_results_unverifiable",
@@ -451,6 +452,96 @@ def auth_results_unverifiable_signal(parsed: Any = None, attachments: Any = None
         reason=AUTH_UNVERIFIABLE_REASON,
         evaluated=False,
     )
+
+
+# ---------------------------------------------------------------------------
+# Verified authentication results (mailbox ingestion only).
+#
+# These run only when the evidence row came from the configured mailbox AND the
+# topmost Authentication-Results header matched a configured, validated
+# receiving provider (see app/services/mailbox/trusted.py). Anything else keeps
+# the unevaluated signal above, so an uploaded header can never award or remove
+# points.
+# ---------------------------------------------------------------------------
+
+#: Combined ceiling for all three authentication failures. A message can fail
+#: SPF, DKIM and DMARC at once - they are correlated observations of one delivery
+#: - so the total is capped instead of stacked to 35.
+AUTH_FAILURE_CAP = 30
+
+
+def _verified_auth(auth: Any) -> Any:
+    """Return a :class:`TrustedAuth`-shaped object, or None when not verified."""
+    if auth is None or not getattr(auth, "verified", False):
+        return None
+    if not getattr(auth, "results", None):
+        return None
+    return auth
+
+
+def verified_auth_signals(auth: Any) -> list[Signal]:
+    """Emit one signal per explicitly failed authentication method.
+
+    ``pass``, ``softfail``, ``neutral``, ``none``, ``temperror`` and
+    ``permerror`` never appear here: only an explicit ``fail`` is scored, an
+    absent method is not a failure, and the combined contribution is capped at
+    :data:`AUTH_FAILURE_CAP`.
+
+    Returns an empty list when authentication was not verified, so the caller
+    keeps the honest unevaluated signal instead.
+    """
+    checked = _verified_auth(auth)
+    if checked is None:
+        return []
+
+    order = ("dmarc", "spf", "dkim")
+    emitted: list[Signal] = []
+    total = 0
+    for method in order:
+        if (checked.results or {}).get(method) != "fail":
+            continue
+        weight = SIGNAL_WEIGHTS[f"{method}_fail"]
+        remaining = max(0, AUTH_FAILURE_CAP - total)
+        # The failure is still reported when the cap is already reached; it just
+        # carries no further points, so nothing is silently dropped.
+        contribution = min(weight, remaining)
+        total += contribution
+        emitted.append(
+            Signal(
+                id=f"{method}_fail",
+                severity=SEVERITY_HIGH if method == "dmarc" else SEVERITY_MEDIUM,
+                contribution=contribution,
+                reason=(
+                    f"The receiving server {checked.authserv_id} recorded an explicit "
+                    f"{method.upper()} failure for this delivery. This result came from "
+                    "the mailbox PHISHGUARD authenticated to, not from a header inside "
+                    "the message."
+                ),
+                evaluated=True,
+            )
+        )
+
+    ordered = checked.results or {}
+    summary = ", ".join(
+        f"{method.upper()}={ordered[method]}"
+        for method in ("spf", "dkim", "dmarc")
+        if method in ordered
+    )
+    # A zero-weight marker so the report and the list view can say "authentication
+    # was checked" without inventing points for a passing result.
+    emitted.append(
+        Signal(
+            id="auth_results_verified",
+            severity=SEVERITY_NONE,
+            contribution=SIGNAL_WEIGHTS["auth_results_verified"],
+            reason=(
+                f"Authentication results were verified from {checked.authserv_id}: {summary}. "
+                "A passing result is treated as neutral, not as proof of legitimacy."
+            ),
+            evaluated=True,
+        )
+    )
+    return emitted
 
 
 def link_host_count_signal(parsed: Any, attachments: Any = None) -> Signal | None:

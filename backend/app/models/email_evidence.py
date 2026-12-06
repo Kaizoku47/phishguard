@@ -46,6 +46,14 @@ EMAIL_EVIDENCE_STATUSES: tuple[str, ...] = (
     STATUS_DELETED,
 )
 
+# Where the bytes came from. Only a message pulled from the configured mailbox
+# may ever carry verified authentication evidence; an uploaded .eml is
+# attacker-supplied and its Authentication-Results header is never trusted.
+SOURCE_UPLOAD = "upload"
+SOURCE_MAILBOX = "mailbox"
+
+EMAIL_EVIDENCE_SOURCES: tuple[str, ...] = (SOURCE_UPLOAD, SOURCE_MAILBOX)
+
 
 class EmailEvidence(Base):
     """One accepted upload: its bytes, its digest, and its parse state."""
@@ -62,6 +70,8 @@ class EmailEvidence(Base):
             "OR (status <> 'deleted' AND deleted_at IS NULL)",
             name="deleted_state",
         ),
+        CheckConstraint("source IN ('upload','mailbox')", name="source"),
+        Index("ix_email_evidence_source", "source"),
         Index("ix_email_evidence_sha256", "sha256"),
         Index("ix_email_evidence_received_at", "received_at"),
         Index("ix_email_evidence_status", "status"),
@@ -89,6 +99,9 @@ class EmailEvidence(Base):
     original_filename: Mapped[str | None] = mapped_column(String(512), nullable=True)
     declared_content_type: Mapped[str | None] = mapped_column(String(255), nullable=True)
     status: Mapped[str] = mapped_column(String(16), nullable=False)
+    # 'upload' for a browser upload, 'mailbox' when pulled from the configured
+    # IMAP mailbox. Never inferred from header content.
+    source: Mapped[str] = mapped_column(String(16), nullable=False, server_default=text("'upload'"))
     parser_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
     defect_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     limit_exceeded: Mapped[str | None] = mapped_column(String(64), nullable=True)

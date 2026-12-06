@@ -211,6 +211,32 @@ their constraints, indexes and foreign keys. `alembic upgrade head` and
 `alembic check` are part of the integration workflow; `alembic check` reported
 no drift in the latest verification.
 
+`0003_mailbox_ingestion` adds `email_evidence.source` (`upload` or `mailbox`,
+checked) and the `mailbox_cursor` table described below.
+
+### The mailbox cursor
+
+One row per configured IMAP folder:
+
+```text
+folder          the folder name exactly as the server reports it
+uidvalidity     the server's UIDVALIDITY when the cursor was recorded
+last_uid        the highest UID handled successfully
+ingested_count  operator counter, not a security control
+```
+
+`last_uid` advances only after a message is fully ingested. When the server
+reports a different `UIDVALIDITY`, every previous UID is meaningless: the cursor
+is set to 0 and the folder is re-scanned. Re-scanning cannot duplicate evidence,
+because ingestion skips a message whose SHA-256 digest is already stored. A
+message that can never succeed (oversized, or a payload the parser rejects) is
+recorded in `audit_events` as `mailbox_message_skipped` and only then passed
+over, so it is visible rather than silently lost.
+
+`email_evidence.source` is never inferred from header content: the API sets
+`upload` and the poller sets `mailbox`. Only a `mailbox` row can ever carry
+verified authentication evidence.
+
 ## Testing
 
 Unit tests need no database:

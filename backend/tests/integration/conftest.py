@@ -64,7 +64,7 @@ async def clean_tables(integration_engine: AsyncEngine) -> AsyncIterator[None]:
         await connection.execute(
             text(
                 "TRUNCATE email_attachments, parsed_emails, analysis_results, "
-                "audit_events, email_evidence CASCADE"
+                "audit_events, mailbox_cursor, email_evidence CASCADE"
             )
         )
     yield

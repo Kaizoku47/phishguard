@@ -1,4 +1,13 @@
-import type { AttachmentList, EmailStatus, IntegrityStatus, InvestigationBundle, ParsedMetadata, PdfDownload, Report } from './types';
+import type {
+  AttachmentList,
+  EmailListResponse,
+  EmailStatus,
+  IntegrityStatus,
+  InvestigationBundle,
+  ParsedMetadata,
+  PdfDownload,
+  Report,
+} from './types';
 import { safeApiMessage } from '../utils/api-messages';
 import { resolveApiBaseUrl } from '../config/api-url';
 import { parseContentDispositionFilename, safePdfFilename } from '../utils/pdf-download';
@@ -87,6 +96,17 @@ async function getJson<T>(path: string, signal?: AbortSignal): Promise<T> {
 
 function endpoint(path: string, uuid: string): string {
   return `/api/v1/emails/${encodeURIComponent(uuid)}${path}`;
+}
+
+export function fetchEmailList(
+  options: { limit?: number; offset?: number } = {},
+  signal?: AbortSignal,
+): Promise<EmailListResponse> {
+  const params = new URLSearchParams({
+    limit: String(options.limit ?? 25),
+    offset: String(options.offset ?? 0),
+  });
+  return getJson<EmailListResponse>(`/api/v1/emails?${params.toString()}`, signal);
 }
 
 export function fetchReport(uuid: string, signal?: AbortSignal): Promise<Report> {

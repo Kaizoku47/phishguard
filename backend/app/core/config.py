@@ -10,7 +10,9 @@ traceback cannot print their contents.
 
 from __future__ import annotations
 
+import logging
 import os
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
@@ -20,6 +22,8 @@ from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.services.email.limits import ParserLimits
+
+logger = logging.getLogger(__name__)
 
 Environment = Literal["development", "test", "staging", "production"]
 
@@ -102,6 +106,32 @@ _SECRET_PLACEHOLDERS = frozenset(
         "secret",
     }
 )
+
+# A configured authserv-id must be a plain DNS name. Wildcards, bare suffixes and
+# partial labels are refused so a typo cannot widen the trust boundary.
+_AUTHSERV_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_AUTHSERV_ID_RE = re.compile(rf"^{_AUTHSERV_LABEL}(?:\.{_AUTHSERV_LABEL})+$")
+
+
+def _normalize_authserv_id(value: str) -> str:
+    """Lowercase, strip whitespace and drop exactly one trailing dot."""
+    return value.strip().lower().removesuffix(".")
+
+
+def _parse_authserv_ids(value: str) -> tuple[str, ...]:
+    """Parse the comma-separated authserv-id list, refusing anything unsafe."""
+    result: list[str] = []
+    for item in value.split(","):
+        candidate = _normalize_authserv_id(item)
+        if not candidate:
+            continue
+        if not _AUTHSERV_ID_RE.match(candidate):
+            raise ValueError(
+                f"mailbox_authserv_ids entry is not a plain DNS name: {item.strip()!r}"
+            )
+        if candidate not in result:
+            result.append(candidate)
+    return tuple(result)
 
 
 class Settings(BaseSettings):
@@ -271,6 +301,97 @@ class Settings(BaseSettings):
     def _agent_requires_a_key(self) -> Settings:
         if self.agent_enabled and self.agent_api_key is None:
             raise ValueError("agent_api_key is required when the agent is enabled")
+        return self
+
+    # -- Mailbox ingestion (IMAP) -------------------------------------------
+    # Optional and disabled by default: the manual .eml upload path is the
+    # normal way to use the application. When enabled, messages are pulled from
+    # an authenticated mailbox over IMAPS, so the receiving server's
+    # Authentication-Results header arrives over a channel the uploader does not
+    # control. IMAPS only: there is no plaintext fallback.
+    mailbox_enabled: bool = Field(default=False, validation_alias="PHISHGUARD_MAILBOX_ENABLED")
+    mailbox_host: str = Field(default="", validation_alias="PHISHGUARD_MAILBOX_HOST")
+    mailbox_port: Annotated[int, Field(ge=1, le=65535)] = Field(
+        default=993, validation_alias="PHISHGUARD_MAILBOX_PORT"
+    )
+    mailbox_user: str = Field(default="", validation_alias="PHISHGUARD_MAILBOX_USER")
+    mailbox_password: SecretStr | None = Field(
+        default=None, validation_alias="PHISHGUARD_MAILBOX_PASSWORD"
+    )
+    mailbox_auth_mode: Literal["password", "oauth2"] = Field(
+        default="password", validation_alias="PHISHGUARD_MAILBOX_AUTH_MODE"
+    )
+    mailbox_oauth_access_token: SecretStr | None = Field(
+        default=None, validation_alias="PHISHGUARD_MAILBOX_OAUTH_ACCESS_TOKEN"
+    )
+    mailbox_folder: str = Field(default="INBOX", validation_alias="PHISHGUARD_MAILBOX_FOLDER")
+    # Comma-separated list. Each entry is an exact, fully qualified DNS name.
+    # No wildcard or suffix matching is performed.
+    mailbox_authserv_ids: str = Field(
+        default="", validation_alias="PHISHGUARD_MAILBOX_AUTHSERV_IDS"
+    )
+    mailbox_poll_seconds: Annotated[int, Field(ge=10, le=3600)] = Field(
+        default=60, validation_alias="PHISHGUARD_MAILBOX_POLL_SECONDS"
+    )
+    mailbox_max_per_poll: Annotated[int, Field(ge=1, le=100)] = Field(
+        default=10, validation_alias="PHISHGUARD_MAILBOX_MAX_PER_POLL"
+    )
+    mailbox_timeout_seconds: Annotated[int, Field(ge=1, le=120)] = Field(
+        default=20, validation_alias="PHISHGUARD_MAILBOX_TIMEOUT_SECONDS"
+    )
+
+    @property
+    def trusted_authserv_ids(self) -> tuple[str, ...]:
+        """Normalised, validated authserv-ids. Empty when none is configured.
+
+        Exact match only: case-insensitive with one optional trailing dot
+        removed. A configured value that is not a plain DNS name is refused, so
+        a wildcard or a partial name can never widen the trust boundary.
+        """
+        return _parse_authserv_ids(self.mailbox_authserv_ids)
+
+    @field_validator("mailbox_password", "mailbox_oauth_access_token")
+    @classmethod
+    def _validate_mailbox_secret(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
+        token = value.get_secret_value().strip()
+        if not token:
+            return None
+        if token in _SECRET_PLACEHOLDERS:
+            raise ValueError("mailbox secret is still a placeholder value")
+        if "\r" in token or "\n" in token:
+            raise ValueError("mailbox secret must not contain line breaks")
+        return SecretStr(token)
+
+    @field_validator("mailbox_host", "mailbox_user", "mailbox_folder")
+    @classmethod
+    def _reject_line_breaks(cls, value: str) -> str:
+        if "\r" in value or "\n" in value:
+            raise ValueError("mailbox settings must not contain line breaks")
+        return value.strip()
+
+    @model_validator(mode="after")
+    def _mailbox_is_configured_when_enabled(self) -> Settings:
+        if not self.mailbox_enabled:
+            return self
+        if self.mailbox_port == 143:
+            raise ValueError("plaintext IMAP (port 143) is refused; use IMAPS on 993")
+        if not self.mailbox_host:
+            raise ValueError("mailbox_host is required when mailbox ingestion is enabled")
+        if not self.mailbox_user:
+            raise ValueError("mailbox_user is required when mailbox ingestion is enabled")
+        if self.mailbox_auth_mode == "password" and self.mailbox_password is None:
+            raise ValueError("mailbox_password is required in password auth mode")
+        if self.mailbox_auth_mode == "oauth2" and self.mailbox_oauth_access_token is None:
+            raise ValueError("mailbox_oauth_access_token is required in oauth2 auth mode")
+        if not self.trusted_authserv_ids:
+            # Allowed: ingestion still works, but no authentication evidence is
+            # ever treated as verified. Startup stays usable and honest.
+            logger.warning(
+                "mailbox ingestion enabled without PHISHGUARD_MAILBOX_AUTHSERV_IDS: "
+                "authentication results stay unverified"
+            )
         return self
 
     # -- Evidence storage ---------------------------------------------------

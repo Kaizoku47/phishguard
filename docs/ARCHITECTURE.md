@@ -481,3 +481,127 @@ Two rules the wording follows:
 
 Signals keep a fixed English title per id in the report UI, so a user sees
 "Sender domain registered in the last 30 days" rather than `newly_registered_domain`.
+
+## 16.2 Dated change record — 2026-12-04: Tier 2 remainder and bounded DNS
+
+**Tier 2 disposition (owner decision).** Of the three Tier 2 items, domain age
+(RDAP) and URL reputation (OTX URL indicator) shipped in the online-evidence
+record above. The third — trusted auth-results ingestion — stays deferred by
+owner decision: PHISHGUARD has no delivery path that makes an
+`Authentication-Results` header trustworthy. An analyst uploads a raw `.eml`, so
+every such header in it is attacker-controlled; trusting an allow-listed
+`authserv-id` name alone would still be forgeable. Lifting the deferral needs a
+signed relay header (HMAC from the operator's mail server) or an IMAP ingestion
+path, and that delivery decision has not been made. Until then
+`auth_results_unverifiable` stays unevaluated and `auth:spf_dkim_dmarc` stays
+listed as missing evidence, and no SPF/DKIM/DMARC pass-or-fail claim is ever
+scored from message content.
+
+**F-07 closed: bounded DNS.** `intel._validate_dns` called `socket.getaddrinfo`
+inline, and a hung nameserver could hold the request open past every other
+deadline. Resolution now runs on a two-thread pool and the caller waits at most
+`PHISHGUARD_INTEL_TIMEOUT_SECONDS`; a late answer is discarded, never used, and
+`provider_timeout` is recorded. The underlying call cannot be cancelled from
+Python, so the stall is bounded for the request, not eliminated for the thread.
+Covered by a regression test that fails on the unbounded path.
+
+
+## 17. Mailbox ingestion and trusted authentication evidence
+
+**Decision.** PHISHGUARD can pull messages directly from an operator-configured
+IMAPS mailbox. This is the only way an `Authentication-Results` header can ever
+influence the deterministic score.
+
+**Why uploads can never be trusted.** The browser upload path accepts a file the
+analyst chooses. Every header in that file was written by whoever produced it, so
+`Authentication-Results: ...; dmarc=pass` is a claim, not a result. The upload
+path therefore keeps emitting `auth_results_unverifiable` with `evaluated=False`
+and weight 0, and the report keeps saying "Authentication could not be checked".
+
+**What mail the feature reads.** `app/services/mailbox/client.py` opens
+`IMAP4_SSL` with `ssl.create_default_context()` (certificate and hostname
+verification, no override), selects the configured folder read-only, searches by
+UID above the stored cursor, checks `RFC822.SIZE` before downloading, and fetches
+with `BODY.PEEK[]` so reading never sets `\Seen`. Port 143 is refused by the
+settings validator; there is no STARTTLS downgrade path.
+`PHISHGUARD_MAILBOX_AUTH_MODE=oauth2` sends an XOAUTH2 SASL payload built from an
+operator-supplied access token. PHISHGUARD does not obtain or refresh tokens, and
+a normal Gmail password does not authenticate.
+
+**How far it has read.** `mailbox_cursor` stores one row per folder: the server's
+`UIDVALIDITY` and the last UID handled successfully. A UIDVALIDITY change means
+every previous UID is meaningless, so the cursor resets to 0 and the folder is
+re-scanned; that is safe because a message whose SHA-256 digest is already stored
+is skipped, never duplicated.
+
+**Cursor safety.** The cursor advances per message *after* ingestion succeeds. A
+transient failure (connection, fetch, storage, database) stops the cycle with the
+cursor untouched, so the same UID is retried next interval. A permanent failure
+(oversized message, payload rejection) is written to `audit_events` as
+`mailbox_message_skipped` and only then passed over, so no message disappears
+silently.
+
+**Trust evaluation (`app/services/mailbox/trusted.py`).** A result is verified
+only when **all** of these hold:
+
+```text
+1. the evidence row's source is 'mailbox', not 'upload';
+2. the message was read through the authenticated IMAPS session;
+3. only the topmost Authentication-Results header is considered;
+4. its authserv-id exactly matches a configured value
+   (case-insensitive, one optional trailing dot, no wildcard or suffix match);
+5. the authserv-id belongs to a provider listed in
+   VALIDATED_TRUST_BOUNDARY_PROVIDERS - currently mx.google.com only;
+6. the header parses, and at least one of SPF, DKIM, DMARC has an unambiguous
+   RFC 8601 result.
+```
+
+**Position is necessary, not sufficient.** Header order plus a matching
+authserv-id only proves anything while the provider actually protects that
+boundary: it must prepend its own result and not let a sender-supplied header
+survive above it. That property is invisible in the message. It is therefore
+asserted per provider in code, and adding a provider is a security decision that
+needs evidence, not a configuration change. A configured but unvalidated
+authserv-id keeps its evidence unverified (`auth_provider_unvalidated`).
+
+**Conservative result handling.** Only an explicit `fail` is scored. `softfail`,
+`neutral`, `none`, `temperror` and `permerror` are not failures; an absent method
+is not a failure; contradictory results for one method (a DKIM pass and a DKIM
+fail together) drop that method instead of charging it; an unrecognised result
+token makes the whole header unusable. A lower-priority header is never used as a
+fallback when the topmost one is rejected.
+
+**Scoring.** Verified results replace `auth_results_unverifiable`:
+
+```text
+dmarc_fail             +25   high
+spf_fail                +5   medium
+dkim_fail               +5   medium
+auth_results_verified    0   marker only, evaluated
+------------------------------------------
+combined ceiling        30   (25+5+5 would be 35)
+```
+
+A passing result is neutral, never a bonus: the only signal it produces is the
+zero-weight marker, so a report can say "authentication was checked" without
+pretending a pass proves legitimacy. The ceiling exists because SPF, DKIM and
+DMARC failures are correlated observations of one delivery, not three independent
+findings.
+
+**Forwarded mail.** A trusted pass describes the delivery *into the configured
+mailbox*. A forwarding hop can add its own results, so a pass is evidence about
+the last hop, not proof that the original sender is legitimate. Failures stay
+meaningful; passes stay neutral.
+
+**Cost and failure mode.** Polling is one cycle at a time, bounded per cycle by
+`PHISHGUARD_MAILBOX_MAX_PER_POLL`. A failed connection logs and retries next
+interval and never crashes the application. Ingestion is the same
+`ingest_message` sequence as an upload, so evidence storage, parsing, analysis,
+PDF export and deletion behave identically for both sources.
+
+**API and UI.** `GET /api/v1/emails` returns a paginated, metadata-only list
+(id, subject, sender, recipients, received time, source, status, score, band and
+authentication status). The web UI adds a "Stored investigations" panel that
+lazily requests that list when expanded and loads the selected report. The
+application is single-user and local: there is no per-tenant filter, and the
+local request guard is the access control.
