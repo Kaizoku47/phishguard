@@ -11,6 +11,7 @@ import {
   LayoutDashboard,
   LoaderCircle,
   LockKeyhole,
+  Mail,
   Menu,
   RotateCcw,
   ScanLine,
@@ -24,6 +25,7 @@ import NeuralCore from './components/NeuralCore';
 import InvestigationLookup from './components/report/InvestigationLookup';
 import MailboxInbox from './components/report/MailboxInbox';
 import MailboxConnection from './components/report/MailboxConnection';
+import InvestigationModeTabs, { type InvestigationMode } from './components/report/InvestigationModeTabs';
 import ReportView from './components/report/ReportView';
 import FullReportPage from './components/report/FullReportPage';
 import InvestigationReportCard from './components/report/InvestigationReportCard';
@@ -68,8 +70,7 @@ function App() {
   const [navOpen, setNavOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [lookupKey, setLookupKey] = useState(0);
-  const [inboxOpen, setInboxOpen] = useState(false);
-  const [mailboxOpen, setMailboxOpen] = useState(false);
+  const [mode, setMode] = useState<InvestigationMode>('upload');
   const [fullReportOpen, setFullReportOpen] = useState(false);
 
   const fileInput = useRef<HTMLInputElement>(null);
@@ -421,11 +422,16 @@ function App() {
               </div>
             </section>
 
+            <InvestigationModeTabs mode={mode} onChange={setMode} />
+
             <div className="workspace-grid">
               <section
                 className="surface surface--upload enter"
-                aria-labelledby="upload-title"
                 aria-busy={busy}
+                id="mode-panel-upload"
+                role="tabpanel"
+                aria-labelledby="mode-tab-upload"
+                hidden={mode !== 'upload'}
               >
                 <div className="surface-head">
                   <div>
@@ -554,6 +560,37 @@ function App() {
                 )}
               </section>
 
+              {/* Rendered only in mailbox mode: mounting it would fire the
+                  status and list requests on an untouched page. */}
+              {mode === 'mailbox' && (
+              <section
+                className="surface surface--mount enter"
+                id="mode-panel-mailbox"
+                role="tabpanel"
+                aria-labelledby="mode-tab-mailbox"
+              >
+                <div className="surface-head">
+                  <div>
+                    <h3 className="surface-title" id="mailbox-title">Mailbox workspace</h3>
+                    <p className="surface-sub">IMAPS · app password · polled every 60 s</p>
+                  </div>
+                  <span className="surface-icon"><Mail aria-hidden="true" size={17} /></span>
+                </div>
+
+                <MailboxConnection onChanged={() => setLookupKey((value) => value + 1)} />
+
+                <div className="mailbox-workspace__list">
+                  <MailboxInbox
+                    refreshKey={lookupKey}
+                    disabled={busy}
+                    onSelect={(uuid) => {
+                      void report.load(uuid);
+                    }}
+                  />
+                </div>
+              </section>
+              )}
+
               <InvestigationReportCard
                 reportState={report.state}
                 uploadBusy={busy}
@@ -567,7 +604,12 @@ function App() {
               />
             </div>
 
-            <section className="uuid-panel enter" ref={reportRef} aria-labelledby="investigation-id-title">
+            <section
+              className="uuid-panel enter"
+              ref={reportRef}
+              aria-labelledby="investigation-id-title"
+              hidden={mode !== 'upload'}
+            >
               <div className="surface-head">
                 <div>
                   <h3 className="surface-title" id="investigation-id-title">Evidence reference</h3>
@@ -608,37 +650,6 @@ function App() {
                   </p>
                 </div>
               )}
-
-              <details
-                className="advanced-lookup"
-                onToggle={(event) => setMailboxOpen(event.currentTarget.open)}
-              >
-                <summary>Connect a mailbox</summary>
-                {/* Mounted on first expand only: an idle page makes no extra
-                    request, which keeps the upload flow's behaviour identical. */}
-                {mailboxOpen && (
-                  <MailboxConnection onChanged={() => setLookupKey((value) => value + 1)} />
-                )}
-              </details>
-
-              <details
-                className="advanced-lookup"
-                onToggle={(event) => setInboxOpen(event.currentTarget.open)}
-              >
-                <summary>Stored investigations</summary>
-                {/* Mounted only while expanded, so an untouched page never
-                    issues a list request (and keeps the upload flow's call
-                    count unchanged). */}
-                {inboxOpen && (
-                  <MailboxInbox
-                    refreshKey={lookupKey}
-                    disabled={busy}
-                    onSelect={(uuid) => {
-                      void report.load(uuid);
-                    }}
-                  />
-                )}
-              </details>
 
               <details className="advanced-lookup">
                 <summary>Advanced: retrieve an existing evidence UUID</summary>
