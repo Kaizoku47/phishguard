@@ -106,11 +106,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # outside the repository. When present it overrides the environment, so a
     # restart reconnects without the operator editing .env.
     effective = settings
-    try:
-        stored = mailbox_credentials.load(credentials_path(settings))
-    except mailbox_credentials.CredentialsError:
-        logger.warning("stored mailbox credentials are unreadable; ignoring them")
-        stored = None
+    # A test run must never reach a real mailbox through the *default* file:
+    # that credential belongs to the operator, not to the suite. An explicitly
+    # configured path is still honoured, which is what the tests use.
+    stored = None
+    uses_default_file = settings.mailbox_credentials_path is None
+    if not (settings.environment == "test" and uses_default_file):
+        try:
+            stored = mailbox_credentials.load(credentials_path(settings))
+        except mailbox_credentials.CredentialsError:
+            logger.warning("stored mailbox credentials are unreadable; ignoring them")
+            stored = None
     if stored is not None:
         effective = settings_with_credentials(settings, stored)
     app.state.settings = effective
