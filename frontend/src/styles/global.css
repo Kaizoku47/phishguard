@@ -2211,3 +2211,46 @@ button.close-nav {
   border-top: 1px solid var(--border-faint);
   padding-top: var(--space-4);
 }
+
+/* -- Investigate sub-navigation -------------------------------------------- */
+
+.nav-caret {
+  margin-left: auto;
+  transition: transform 120ms ease;
+  opacity: 0.7;
+}
+
+.nav-caret.is-open {
+  transform: rotate(180deg);
+}
+
+.nav-sublist {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: var(--space-1) 0 var(--space-2);
+  padding: 0 0 0 var(--space-3);
+  list-style: none;
+  border-left: 1px solid var(--border-faint);
+}
+
+.nav-item--sub {
+  padding-left: var(--space-2);
+  font-size: var(--text-sm);
+}
+
+.nav-sub-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.2;
+}
+
+.nav-sub-text small {
+  color: var(--muted-deep);
+  font-size: 0.6875rem;
+}
+
+.nav-item--sub.active .nav-sub-text small {
+  color: var(--muted);
+}

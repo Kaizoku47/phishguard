@@ -8,7 +8,9 @@ import {
   Copy,
   Cpu,
   FileText,
+  LayoutDashboard,
   LoaderCircle,
+  ChevronDown,
   LockKeyhole,
   Mail,
   Menu,
@@ -25,7 +27,6 @@ import InvestigationLookup from './components/report/InvestigationLookup';
 import MailboxInbox from './components/report/MailboxInbox';
 import MailboxConnection from './components/report/MailboxConnection';
 import { useRoute } from './hooks/useRoute';
-import { routeHref } from './utils/route';
 import ReportView from './components/report/ReportView';
 import FullReportPage from './components/report/FullReportPage';
 import InvestigationReportCard from './components/report/InvestigationReportCard';
@@ -71,6 +72,7 @@ function App() {
   const [copied, setCopied] = useState(false);
   const [lookupKey, setLookupKey] = useState(0);
   const [route, navigate] = useRoute();
+  const [investigateOpen, setInvestigateOpen] = useState(true);
   const [fullReportOpen, setFullReportOpen] = useState(false);
 
   const fileInput = useRef<HTMLInputElement>(null);
@@ -264,29 +266,29 @@ function App() {
     }
   }
 
-  const navItems = [
+  // "Investigate" is a parent entry that expands into the two ways of getting
+  // a message in. Collapsed it is still clickable: the first click opens it.
+  const investigateChildren = [
     {
       label: 'Upload .eml',
-      icon: <UploadCloud aria-hidden="true" size={18} />,
-      active: route === 'upload',
-      disabled: false,
-      href: routeHref('upload'),
-      onClick: () => navigate('upload'),
+      route: 'upload' as const,
+      icon: <UploadCloud aria-hidden="true" size={16} />,
+      hint: 'A file you provide',
     },
     {
-      label: 'Mailbox',
-      icon: <Mail aria-hidden="true" size={18} />,
-      active: route === 'mailbox',
-      disabled: false,
-      href: routeHref('mailbox'),
-      onClick: () => navigate('mailbox'),
+      label: 'Connect email',
+      route: 'mailbox' as const,
+      icon: <Mail aria-hidden="true" size={16} />,
+      hint: 'A mailbox PHISHGUARD polls',
     },
+  ];
+
+  const secondaryNav = [
     {
       label: 'Report',
       icon: <ScrollText aria-hidden="true" size={18} />,
       active: false,
       disabled: report.state.status !== 'loaded',
-      href: undefined,
       onClick: () => reportRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }),
     },
     {
@@ -294,7 +296,6 @@ function App() {
       icon: <Settings2 aria-hidden="true" size={18} />,
       active: false,
       disabled: true,
-      href: undefined,
       onClick: () => {},
     },
   ];
@@ -329,10 +330,55 @@ function App() {
           <div className="sidebar-section">
             <p className="nav-label">Command</p>
             <ul className="nav-list">
-              {navItems.map((item, index) => (
+              <li>
+                {/* Buttons, not anchors: the report UI is asserted to contain
+                    no links at all, and a nav anchor would break that. */}
+                <button
+                  type="button"
+                  className={`nav-item${investigateOpen ? ' active' : ''}`}
+                  aria-expanded={investigateOpen}
+                  aria-controls="investigate-subnav"
+                  onClick={() => setInvestigateOpen((open) => !open)}
+                >
+                  <LayoutDashboard aria-hidden="true" size={18} />
+                  Investigate
+                  <span className="nav-index">01</span>
+                  <ChevronDown
+                    aria-hidden="true"
+                    size={14}
+                    className={`nav-caret${investigateOpen ? ' is-open' : ''}`}
+                  />
+                </button>
+                {investigateOpen && (
+                  <ul className="nav-sublist" id="investigate-subnav">
+                    {investigateChildren.map((child, index) => {
+                      const selected = route === child.route;
+                      return (
+                        <li key={child.route}>
+                          <button
+                            type="button"
+                            className={`nav-item nav-item--sub${selected ? ' active' : ''}`}
+                            aria-current={selected ? 'page' : undefined}
+                            onClick={() => {
+                              navigate(child.route);
+                              setNavOpen(false);
+                            }}
+                          >
+                            {child.icon}
+                            <span className="nav-sub-text">
+                              {child.label}
+                              <small>{child.hint}</small>
+                            </span>
+                            <span className="nav-index">{`01.${index + 1}`}</span>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </li>
+              {secondaryNav.map((item, index) => (
                 <li key={item.label}>
-                  {/* Buttons, not anchors: the report UI is asserted to contain
-                      no links at all, and a nav anchor would break that. */}
                   <button
                     type="button"
                     className={`nav-item${item.active ? ' active' : ''}`}
@@ -342,7 +388,7 @@ function App() {
                   >
                     {item.icon}
                     {item.label}
-                    <span className="nav-index">{item.disabled ? 'LATER' : `0${index + 1}`}</span>
+                    <span className="nav-index">{item.disabled ? 'LATER' : `0${index + 2}`}</span>
                   </button>
                 </li>
               ))}
