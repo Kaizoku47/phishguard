@@ -103,6 +103,8 @@ async function expectLoaded() {
 beforeEach(() => {
   localStorage.clear();
   sessionStorage.clear();
+  // The manual lookup and upload form live on the upload page.
+  window.location.hash = '#/upload';
   vi.stubGlobal('XMLHttpRequest', class {});
 });
 

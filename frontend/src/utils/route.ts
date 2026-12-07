@@ -7,13 +7,15 @@
  * the operator on the page they were using.
  */
 
-export type Route = 'upload' | 'mailbox';
+export type Route = 'home' | 'upload' | 'mailbox';
 
-export const DEFAULT_ROUTE: Route = 'upload';
+/** The landing page is what a first visit shows. */
+export const DEFAULT_ROUTE: Route = 'home';
 
-export const ROUTES: Route[] = ['upload', 'mailbox'];
+export const ROUTES: Route[] = ['home', 'upload', 'mailbox'];
 
 const PATHS: Record<Route, string> = {
+  home: '#/',
   upload: '#/upload',
   mailbox: '#/mailbox',
 };
@@ -21,6 +23,9 @@ const PATHS: Record<Route, string> = {
 /** Map a raw `location.hash` value to a known route. Unknown hashes fall back. */
 export function parseHash(hash: string): Route {
   const cleaned = hash.trim().replace(/^#\/?/, '').replace(/\/+$/, '').toLowerCase();
+  if (cleaned === '') {
+    return DEFAULT_ROUTE;
+  }
   const match = ROUTES.find((route) => route === cleaned);
   return match ?? DEFAULT_ROUTE;
 }

@@ -53,11 +53,22 @@ describe('Investigate navigation', () => {
     expect(screen.queryByRole('button', { name: /Connect email/i })).toBeNull();
   });
 
-  it('opens the upload page by default', () => {
+  it('opens the landing page first', () => {
     render(<App />);
 
+    expect(screen.getByRole('heading', { name: /Begin with/i })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Upload an \.eml file/i })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Connect an email account/i })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: /Evidence workspace/i })).toBeNull();
+  });
+
+  it('reaches the upload page from the landing card', () => {
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: /Upload an \.eml file/i }));
+
     expect(screen.getByRole('heading', { name: /Evidence workspace/i })).toBeTruthy();
-    expect(screen.queryByRole('heading', { name: /Mailbox workspace/i })).toBeNull();
+    expect(window.location.hash).toBe('#/upload');
   });
 
   it('switches to the mailbox page and back', () => {

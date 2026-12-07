@@ -54,6 +54,8 @@ function startButton(): HTMLButtonElement {
 }
 
 beforeEach(() => {
+  // The upload flow is a page of its own now; the landing page is the default.
+  window.location.hash = '#/upload';
   localStorage.clear();
   sessionStorage.clear();
   MockXHR.instances = [];

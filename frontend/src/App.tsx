@@ -22,10 +22,10 @@ import {
   UploadCloud,
   X,
 } from 'lucide-react';
-import NeuralCore from './components/NeuralCore';
 import InvestigationLookup from './components/report/InvestigationLookup';
 import MailboxInbox from './components/report/MailboxInbox';
 import MailboxConnection from './components/report/MailboxConnection';
+import LandingPage from './components/report/LandingPage';
 import { useRoute } from './hooks/useRoute';
 import ReportView from './components/report/ReportView';
 import FullReportPage from './components/report/FullReportPage';
@@ -331,6 +331,21 @@ function App() {
             <p className="nav-label">Command</p>
             <ul className="nav-list">
               <li>
+                <button
+                  type="button"
+                  className={`nav-item${route === 'home' ? ' active' : ''}`}
+                  aria-current={route === 'home' ? 'page' : undefined}
+                  onClick={() => {
+                    navigate('home');
+                    setNavOpen(false);
+                  }}
+                >
+                  <LayoutDashboard aria-hidden="true" size={18} />
+                  Overview
+                  <span className="nav-index">00</span>
+                </button>
+              </li>
+              <li>
                 {/* Buttons, not anchors: the report UI is asserted to contain
                     no links at all, and a nav anchor would break that. */}
                 <button
@@ -434,7 +449,7 @@ function App() {
           </header>
 
           <main className="workspace">
-            <div className="command-header">
+            <div className="command-header" hidden={route === 'home'}>
               <div>
                 <p className="command-kicker">
                   <BrainCircuit aria-hidden="true" size={15} />
@@ -459,33 +474,9 @@ function App() {
               </div>
             </div>
 
-            <section
-              className="hero-grid enter"
-              aria-labelledby="welcome-title"
-              hidden={route !== 'upload'}
-            >
-              <div className="hero-copy">
-                <h3 className="hero-title" id="welcome-title">
-                  Begin with <em>one message.</em>
-                </h3>
-                <p className="hero-lede">
-                  Submit a single <code>.eml</code> file. The response is bound to a private
-                  investigation UUID; no raw message body, attachment bytes or stored paths are
-                  returned by the report endpoint.
-                </p>
-                <ul className="step-rail">
-                  <li className="step"><span className="step-num">01</span> Start the local API</li>
-                  <li className="step"><span className="step-num">02</span> Upload evidence</li>
-                  <li className="step"><span className="step-num">03</span> Retrieve report</li>
-                </ul>
-              </div>
-              <div className="neural-stage">
-                <NeuralCore />
-                <span className="stage-caption">Brand illustration · not live AI activity</span>
-              </div>
-            </section>
+            {route === 'home' && <LandingPage onNavigate={navigate} />}
 
-            <div className="workspace-grid">
+            <div className="workspace-grid" hidden={route === 'home'}>
               <section
                 className="surface surface--upload enter"
                 aria-busy={busy}

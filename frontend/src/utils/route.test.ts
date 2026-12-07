@@ -2,15 +2,16 @@ import { describe, expect, it } from 'vitest';
 import { DEFAULT_ROUTE, parseHash, routeHref, ROUTES } from './route';
 
 describe('route parsing', () => {
-  it('defaults to the upload page for an empty hash', () => {
-    expect(parseHash('')).toBe('upload');
-    expect(parseHash('#')).toBe('upload');
-    expect(parseHash('#/')).toBe('upload');
+  it('defaults to the landing page for an empty hash', () => {
+    expect(parseHash('')).toBe('home');
+    expect(parseHash('#')).toBe('home');
+    expect(parseHash('#/')).toBe('home');
   });
 
   it('maps each known path to its route', () => {
     expect(parseHash('#/upload')).toBe('upload');
     expect(parseHash('#/mailbox')).toBe('mailbox');
+    expect(parseHash('#/home')).toBe('home');
   });
 
   it('tolerates case, missing slash and a trailing slash', () => {
