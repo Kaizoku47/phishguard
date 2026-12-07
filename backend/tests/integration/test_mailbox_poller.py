@@ -35,7 +35,7 @@ MESSAGE = (
 )
 
 
-def test_settings(tmp_path: Any):
+def mailbox_settings(tmp_path: Any):
     """Deterministic settings: no intel, no agent, no RDAP, mailbox on."""
     return get_settings().model_copy(
         update={
@@ -52,6 +52,9 @@ def test_settings(tmp_path: Any):
             "mailbox_authserv_ids": "mx.google.com",
             "mailbox_folder": "INBOX",
             "mailbox_max_per_poll": 10,
+            # These tests exercise the walk itself, so keep the historical
+            # behaviour; the skip-history default has its own test.
+            "mailbox_import_history": True,
             "evidence_root": tmp_path / "evidence",
         }
     )
@@ -72,6 +75,9 @@ class FakeLive:
 
     def uidvalidity(self) -> int:
         return self.uidvalidity_value
+
+    def max_uid(self) -> int:
+        return max(self.uids) if self.uids else 0
 
     @contextlib.contextmanager
     def read_only(self):
@@ -104,7 +110,7 @@ def install_fake(monkeypatch: pytest.MonkeyPatch, live: FakeLive) -> None:
 
 
 async def make_poller(tmp_path: Any) -> tuple[MailboxPoller, async_sessionmaker[Any], Any]:
-    settings = test_settings(tmp_path)
+    settings = mailbox_settings(tmp_path)
     validate_test_target(settings.database_url_test)
     engine = create_async_engine(settings.database_url_test, pool_pre_ping=True)
     factory: async_sessionmaker[Any] = async_sessionmaker(
