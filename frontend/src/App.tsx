@@ -8,7 +8,6 @@ import {
   Copy,
   Cpu,
   FileText,
-  LayoutDashboard,
   LoaderCircle,
   LockKeyhole,
   Mail,
@@ -25,7 +24,8 @@ import NeuralCore from './components/NeuralCore';
 import InvestigationLookup from './components/report/InvestigationLookup';
 import MailboxInbox from './components/report/MailboxInbox';
 import MailboxConnection from './components/report/MailboxConnection';
-import InvestigationModeTabs, { type InvestigationMode } from './components/report/InvestigationModeTabs';
+import { useRoute } from './hooks/useRoute';
+import { routeHref } from './utils/route';
 import ReportView from './components/report/ReportView';
 import FullReportPage from './components/report/FullReportPage';
 import InvestigationReportCard from './components/report/InvestigationReportCard';
@@ -70,7 +70,7 @@ function App() {
   const [navOpen, setNavOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [lookupKey, setLookupKey] = useState(0);
-  const [mode, setMode] = useState<InvestigationMode>('upload');
+  const [route, navigate] = useRoute();
   const [fullReportOpen, setFullReportOpen] = useState(false);
 
   const fileInput = useRef<HTMLInputElement>(null);
@@ -266,17 +266,27 @@ function App() {
 
   const navItems = [
     {
-      label: 'Investigate',
-      icon: <LayoutDashboard aria-hidden="true" size={18} />,
-      active: true,
+      label: 'Upload .eml',
+      icon: <UploadCloud aria-hidden="true" size={18} />,
+      active: route === 'upload',
       disabled: false,
-      onClick: () => window.scrollTo({ top: 0, behavior: 'smooth' }),
+      href: routeHref('upload'),
+      onClick: () => navigate('upload'),
+    },
+    {
+      label: 'Mailbox',
+      icon: <Mail aria-hidden="true" size={18} />,
+      active: route === 'mailbox',
+      disabled: false,
+      href: routeHref('mailbox'),
+      onClick: () => navigate('mailbox'),
     },
     {
       label: 'Report',
       icon: <ScrollText aria-hidden="true" size={18} />,
       active: false,
-      disabled: false,
+      disabled: report.state.status !== 'loaded',
+      href: undefined,
       onClick: () => reportRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }),
     },
     {
@@ -284,6 +294,7 @@ function App() {
       icon: <Settings2 aria-hidden="true" size={18} />,
       active: false,
       disabled: true,
+      href: undefined,
       onClick: () => {},
     },
   ];
@@ -320,6 +331,8 @@ function App() {
             <ul className="nav-list">
               {navItems.map((item, index) => (
                 <li key={item.label}>
+                  {/* Buttons, not anchors: the report UI is asserted to contain
+                      no links at all, and a nav anchor would break that. */}
                   <button
                     type="button"
                     className={`nav-item${item.active ? ' active' : ''}`}
@@ -400,7 +413,11 @@ function App() {
               </div>
             </div>
 
-            <section className="hero-grid enter" aria-labelledby="welcome-title">
+            <section
+              className="hero-grid enter"
+              aria-labelledby="welcome-title"
+              hidden={route !== 'upload'}
+            >
               <div className="hero-copy">
                 <h3 className="hero-title" id="welcome-title">
                   Begin with <em>one message.</em>
@@ -422,16 +439,12 @@ function App() {
               </div>
             </section>
 
-            <InvestigationModeTabs mode={mode} onChange={setMode} />
-
             <div className="workspace-grid">
               <section
                 className="surface surface--upload enter"
                 aria-busy={busy}
-                id="mode-panel-upload"
-                role="tabpanel"
-                aria-labelledby="mode-tab-upload"
-                hidden={mode !== 'upload'}
+                aria-labelledby="upload-title"
+                hidden={route !== 'upload'}
               >
                 <div className="surface-head">
                   <div>
@@ -562,12 +575,10 @@ function App() {
 
               {/* Rendered only in mailbox mode: mounting it would fire the
                   status and list requests on an untouched page. */}
-              {mode === 'mailbox' && (
+              {route === 'mailbox' && (
               <section
                 className="surface surface--mount enter"
-                id="mode-panel-mailbox"
-                role="tabpanel"
-                aria-labelledby="mode-tab-mailbox"
+                aria-labelledby="mailbox-title"
               >
                 <div className="surface-head">
                   <div>
@@ -608,7 +619,7 @@ function App() {
               className="uuid-panel enter"
               ref={reportRef}
               aria-labelledby="investigation-id-title"
-              hidden={mode !== 'upload'}
+              hidden={route !== 'upload'}
             >
               <div className="surface-head">
                 <div>
