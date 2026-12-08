@@ -3,11 +3,11 @@ import { API_BASE, kindForStatus } from './api/client';
 import {
   Activity,
   AlertTriangle,
-  BrainCircuit,
   CheckCircle2,
   Copy,
   Cpu,
   FileText,
+  Inbox,
   LayoutDashboard,
   LoaderCircle,
   ChevronDown,
@@ -452,14 +452,19 @@ function App() {
             <div className="command-header" hidden={route === 'home'}>
               <div>
                 <p className="command-kicker">
-                  <BrainCircuit aria-hidden="true" size={15} />
-                  AI cyber intelligence / intake layer
+                  {route === 'mailbox' ? (
+                    <><Inbox aria-hidden="true" size={15} /> Mailbox intake / continuous collection</>
+                  ) : (
+                    <><UploadCloud aria-hidden="true" size={15} /> Manual intake / single evidence file</>
+                  )}
                 </p>
-                <h2 className="command-title">Observe. Submit. Resolve.</h2>
+                <h2 className="command-title">
+                  {route === 'mailbox' ? <>Watch. Collect. Verify.</> : <>Drop. Parse. Explain.</>}
+                </h2>
                 <p className="command-desc">
-                  Submit one message for deterministic analysis, then retrieve its stored report by
-                  evidence UUID. The AI narrative is supplementary; the verdict remains with the
-                  deterministic engine.
+                  {route === 'mailbox'
+                    ? 'Connect one mailbox over IMAPS. PHISHGUARD polls it at a fixed interval, ingests new messages, and only accepts SPF, DKIM and DMARC results written by the receiving server it authenticated to.'
+                    : 'Hand PHISHGUARD one raw .eml file. It is preserved as evidence, parsed without execution, scored by the deterministic engine, and explained in plain language.'}
                 </p>
               </div>
               <div className="command-meta">
@@ -469,7 +474,9 @@ function App() {
                 </div>
                 <div className="meta-item">
                   <span className="meta-label">Scope</span>
-                  <span className="meta-value">Single evidence</span>
+                  <span className="meta-value">
+                    {route === 'mailbox' ? 'Whole mailbox' : 'Single evidence'}
+                  </span>
                 </div>
               </div>
             </div>
