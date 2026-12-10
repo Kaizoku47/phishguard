@@ -84,7 +84,7 @@ export default function MailboxConnection({ onChanged }: MailboxConnectionProps)
   }
 
   return (
-    <section className="mailbox-connect" aria-label="Mailbox connection">
+    <section className="mailbox-connect" aria-label="Connection details">
       <div className="mailbox-inbox__header">
         <h3>
           <Inbox aria-hidden="true" size={16} /> Mailbox

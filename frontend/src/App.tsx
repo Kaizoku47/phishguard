@@ -4,7 +4,6 @@ import {
   Activity,
   AlertTriangle,
   CheckCircle2,
-  Copy,
   Cpu,
   FileText,
   Inbox,
@@ -16,18 +15,17 @@ import {
   Menu,
   RotateCcw,
   ScanLine,
+  Search,
   ScrollText,
   Settings2,
   ShieldCheck,
   UploadCloud,
   X,
 } from 'lucide-react';
-import InvestigationLookup from './components/report/InvestigationLookup';
 import MailboxInbox from './components/report/MailboxInbox';
 import MailboxConnection from './components/report/MailboxConnection';
 import LandingPage from './components/report/LandingPage';
 import { useRoute } from './hooks/useRoute';
-import ReportView from './components/report/ReportView';
 import FullReportPage from './components/report/FullReportPage';
 import InvestigationReportCard from './components/report/InvestigationReportCard';
 import { useInvestigationReport } from './hooks/useInvestigationReport';
@@ -35,13 +33,6 @@ import { formatBytes } from './utils/format';
 import { safeApiMessage } from './utils/api-messages';
 
 type Phase = 'idle' | 'uploading' | 'analyzing' | 'success' | 'error';
-
-interface UploadResult {
-  id: string;
-  status: string;
-  sha256?: string;
-  sizeBytes?: number;
-}
 
 type ChipTone = 'neutral' | 'ready' | 'waiting' | 'busy';
 
@@ -66,33 +57,76 @@ function App() {
   const [phase, setPhase] = useState<Phase>('idle');
   const [progress, setProgress] = useState(0);
   const [message, setMessage] = useState('');
-  const [result, setResult] = useState<UploadResult | null>(null);
   const [dragActive, setDragActive] = useState(false);
+  // Desktop: the sidebar collapses to zero width. Mobile: it slides over the
+  // content behind a scrim. One state drives both.
   const [navOpen, setNavOpen] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [navCollapsed, setNavCollapsed] = useState(false);
+  const [isMobile, setIsMobile] = useState(false);
   const [lookupKey, setLookupKey] = useState(0);
   const [route, navigate] = useRoute();
-  const [investigateOpen, setInvestigateOpen] = useState(true);
+  const [investigateOpen, setInvestigateOpen] = useState(false);
+  // Desktop rail only: a labeled panel beside the Investigate icon. Hover with
+  // intent delay, focus, or click all open it; leaving or Escape closes it.
+  const [flyoutOpen, setFlyoutOpen] = useState(false);
+  const flyoutTimers = useRef<{ open?: ReturnType<typeof setTimeout>; close?: ReturnType<typeof setTimeout> }>({});
+  const railCollapsed = !isMobile && navCollapsed;
   const [fullReportOpen, setFullReportOpen] = useState(false);
 
   const fileInput = useRef<HTMLInputElement>(null);
   const request = useRef<XMLHttpRequest | null>(null);
-  const reportRef = useRef<HTMLElement>(null);
-  const fullReportRef = useRef<HTMLDivElement>(null);
-  const report = useInvestigationReport();
+  const reportHostRef = useRef<HTMLDivElement>(null);
+
+  // The summary card is the only place a loaded result renders, so every entry
+  // point scrolls to it rather than leaving the user where they clicked.
+  function scrollToReport() {
+    reportHostRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+  // One report controller per page. A single shared controller meant a report
+  // opened on the upload page stayed visible on the mailbox page (and back).
+  const uploadReport = useInvestigationReport();
+  const mailboxReport = useInvestigationReport();
+  const report = route === 'mailbox' ? mailboxReport : uploadReport;
   const mounted = useRef(true);
   const uploadSettled = useRef(false);
   const uploadCancelled = useRef(false);
   const dragDepth = useRef(0);
 
+  // The two layouts need different behaviour from one button, so the breakpoint
+  // is tracked rather than duplicated in CSS-only media queries.
+  useEffect(() => {
+    const query = window.matchMedia('(max-width: 820px)');
+    const sync = () => {
+      setIsMobile(query.matches);
+      // Leaving mobile clears the overlay state; entering it clears the
+      // desktop collapse, so neither leaves the other's state stuck.
+      if (query.matches) setNavCollapsed(false);
+      else setNavOpen(false);
+    };
+    sync();
+    query.addEventListener('change', sync);
+    return () => query.removeEventListener('change', sync);
+  }, []);
+
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
+      clearTimeout(flyoutTimers.current.open);
+      clearTimeout(flyoutTimers.current.close);
       request.current?.abort();
       request.current = null;
     };
   }, []);
+
+  // Investigate starts collapsed on a first visit (the overview page is what a
+  // new visitor sees), but a deep link to either child route, or arriving on
+  // one from the landing page, must expand the group so the active child is
+  // visible. A deliberate collapse by the operator is preserved: this only
+  // reacts to route changes.
+  useEffect(() => {
+    if (route === 'upload' || route === 'mailbox') setInvestigateOpen(true);
+  }, [route]);
 
   const busy = phase === 'uploading' || phase === 'analyzing';
   const reportRetrievalFailed = phase === 'success' && report.state.status === 'error';
@@ -109,9 +143,7 @@ function App() {
       setPhase('error');
       setProgress(0);
       setMessage('No file selected. Choose a valid .eml file.');
-      setResult(null);
-      setCopied(false);
-      return;
+        return;
     }
     const isEml = candidate.name.toLowerCase().endsWith('.eml') || candidate.type === 'message/rfc822';
     if (!isEml) {
@@ -119,25 +151,19 @@ function App() {
       setPhase('error');
       setProgress(0);
       setMessage('Unsupported file format. Please select a valid .eml file.');
-      setResult(null);
-      setCopied(false);
-      return;
+        return;
     }
     if (candidate.size > MAX_UPLOAD_BYTES) {
       setFile(null);
       setPhase('error');
       setProgress(0);
       setMessage(`File exceeds the ${MAX_UPLOAD_LABEL} limit. Choose a smaller .eml file.`);
-      setResult(null);
-      setCopied(false);
-      return;
+        return;
     }
     setFile(candidate);
     setPhase('idle');
     setProgress(0);
     setMessage('');
-    setResult(null);
-    setCopied(false);
   }
 
   function onFileChange(event: ChangeEvent<HTMLInputElement>) {
@@ -153,7 +179,6 @@ function App() {
     setFile(null);
     setProgress(0);
     setMessage('');
-    setCopied(false);
     setPhase((current) => (current === 'success' ? 'success' : 'idle'));
   }
 
@@ -177,8 +202,6 @@ function App() {
     setPhase('idle');
     setProgress(0);
     setMessage('');
-    setResult(null);
-    setCopied(false);
     report.reset();
     setLookupKey((value) => value + 1);
   }
@@ -193,8 +216,6 @@ function App() {
     setPhase('uploading');
     setProgress(0);
     setMessage('');
-    setResult(null);
-    setCopied(false);
     report.reset();
 
     xhr.upload.onprogress = (event) => {
@@ -215,12 +236,6 @@ function App() {
       try {
         const body = JSON.parse(xhr.responseText) as Record<string, unknown>;
         if (xhr.status === 201 && typeof body.id === 'string') {
-          setResult({
-            id: body.id,
-            status: typeof body.status === 'string' ? body.status : 'unknown',
-            sha256: typeof body.sha256 === 'string' ? body.sha256 : undefined,
-            sizeBytes: typeof body.size_bytes === 'number' ? body.size_bytes : undefined,
-          });
           setPhase('success');
           setMessage('Upload accepted. Retrieving the investigation report…');
           void report.load(body.id);
@@ -256,30 +271,43 @@ function App() {
     xhr.send(file);
   }
 
-  async function copyId() {
-    if (!result) return;
-    try {
-      await navigator.clipboard.writeText(result.id);
-      setCopied(true);
-    } catch {
-      setCopied(false);
-    }
+  function openFlyout(immediate = false) {
+    clearTimeout(flyoutTimers.current.close);
+    clearTimeout(flyoutTimers.current.open);
+    if (immediate) setFlyoutOpen(true);
+    else flyoutTimers.current.open = setTimeout(() => setFlyoutOpen(true), 150);
+  }
+
+  function closeFlyout(delayed = false) {
+    clearTimeout(flyoutTimers.current.open);
+    clearTimeout(flyoutTimers.current.close);
+    if (delayed) flyoutTimers.current.close = setTimeout(() => setFlyoutOpen(false), 250);
+    else setFlyoutOpen(false);
+  }
+
+  // The rail is collapsed: clicking the parent icon opens the flyout instead of
+  // silently expanding a sublist the rail cannot show.
+  function onInvestigateClick() {
+    if (railCollapsed) setFlyoutOpen((open) => !open);
+    else setInvestigateOpen((open) => !open);
   }
 
   // "Investigate" is a parent entry that expands into the two ways of getting
   // a message in. Collapsed it is still clickable: the first click opens it.
+  // The parent is "current" whenever one of its children is the open page, and
+  // the flyout's open state does not make it look like the current page.
+  const investigateCurrent = route === 'upload' || route === 'mailbox';
+
   const investigateChildren = [
     {
       label: 'Upload .eml',
       route: 'upload' as const,
       icon: <UploadCloud aria-hidden="true" size={16} />,
-      hint: 'A file you provide',
     },
     {
       label: 'Connect email',
       route: 'mailbox' as const,
       icon: <Mail aria-hidden="true" size={16} />,
-      hint: 'A mailbox PHISHGUARD polls',
     },
   ];
 
@@ -289,7 +317,7 @@ function App() {
       icon: <ScrollText aria-hidden="true" size={18} />,
       active: false,
       disabled: report.state.status !== 'loaded',
-      onClick: () => reportRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }),
+      onClick: scrollToReport,
     },
     {
       label: 'Settings',
@@ -307,16 +335,18 @@ function App() {
       <div className="ambient-glow ambient-glow--violet" aria-hidden="true" />
       {navOpen && <div className="scrim" onClick={() => setNavOpen(false)} aria-hidden="true" />}
 
-      <div className={`app-shell${fullReportOpen ? ' app-shell--background' : ''}`} aria-hidden={fullReportOpen}>
+      <div
+        className={`app-shell${fullReportOpen ? ' app-shell--background' : ''}${
+          !isMobile && navCollapsed ? ' app-shell--collapsed' : ''
+        }`}
+        aria-hidden={fullReportOpen}
+      >
         <aside className={`sidebar${navOpen ? ' is-open' : ''}`} aria-label="Primary navigation">
           <div className="brand">
             <span className="brand-mark">
               <ShieldCheck aria-hidden="true" size={21} />
             </span>
-            <div>
-              <div className="brand-name">PHISHGUARD</div>
-              <span className="brand-sub">Neural Sentinel</span>
-            </div>
+            <div className="brand-name nav-text">PHISHGUARD</div>
             <button
               type="button"
               className="icon-button close-nav"
@@ -328,7 +358,7 @@ function App() {
           </div>
 
           <div className="sidebar-section">
-            <p className="nav-label">Command</p>
+            <p className="nav-label nav-text">Command</p>
             <ul className="nav-list">
               <li>
                 <button
@@ -341,32 +371,36 @@ function App() {
                   }}
                 >
                   <LayoutDashboard aria-hidden="true" size={18} />
-                  Overview
-                  <span className="nav-index">00</span>
+                  <span className="nav-text">Overview</span>
                 </button>
               </li>
-              <li>
+              <li
+                className="nav-flyout-host"
+                onMouseEnter={() => railCollapsed && openFlyout()}
+                onMouseLeave={() => railCollapsed && closeFlyout(true)}
+              >
                 {/* Buttons, not anchors: the report UI is asserted to contain
                     no links at all, and a nav anchor would break that. */}
                 <button
                   type="button"
-                  className={`nav-item${investigateOpen ? ' active' : ''}`}
-                  aria-expanded={investigateOpen}
-                  aria-controls="investigate-subnav"
-                  onClick={() => setInvestigateOpen((open) => !open)}
+                  className={`nav-item${investigateCurrent ? ' active' : ''}`}
+                  aria-current={investigateCurrent ? 'page' : undefined}
+                  aria-expanded={railCollapsed ? flyoutOpen : investigateOpen}
+                  aria-controls={railCollapsed ? 'investigate-flyout' : 'investigate-subnav'}
+                  onFocus={() => railCollapsed && openFlyout(true)}
+                  onClick={onInvestigateClick}
                 >
-                  <LayoutDashboard aria-hidden="true" size={18} />
-                  Investigate
-                  <span className="nav-index">01</span>
+                  <Search aria-hidden="true" size={18} />
+                  <span className="nav-text">Investigate</span>
                   <ChevronDown
                     aria-hidden="true"
                     size={14}
                     className={`nav-caret${investigateOpen ? ' is-open' : ''}`}
                   />
                 </button>
-                {investigateOpen && (
+                {investigateOpen && !railCollapsed && (
                   <ul className="nav-sublist" id="investigate-subnav">
-                    {investigateChildren.map((child, index) => {
+                    {investigateChildren.map((child) => {
                       const selected = route === child.route;
                       return (
                         <li key={child.route}>
@@ -382,17 +416,53 @@ function App() {
                             {child.icon}
                             <span className="nav-sub-text">
                               {child.label}
-                              <small>{child.hint}</small>
                             </span>
-                            <span className="nav-index">{`01.${index + 1}`}</span>
                           </button>
                         </li>
                       );
                     })}
                   </ul>
                 )}
+                  {railCollapsed && flyoutOpen && (
+                    <div
+                      className="nav-flyout"
+                      id="investigate-flyout"
+                      onMouseEnter={() => openFlyout(true)}
+                      onMouseLeave={() => closeFlyout(true)}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Escape') {
+                          closeFlyout();
+                          (document.querySelector('.nav-flyout-host .nav-item') as HTMLElement)?.focus();
+                        }
+                      }}
+                    >
+                      <p className="nav-flyout__title">Investigate</p>
+                      <ul className="nav-flyout__list">
+                        {investigateChildren.map((child) => {
+                          const selected = route === child.route;
+                          return (
+                            <li key={child.route}>
+                              <button
+                                type="button"
+                                className={`nav-flyout__item${selected ? ' is-active' : ''}`}
+                                aria-current={selected ? 'page' : undefined}
+                                onClick={() => {
+                                  navigate(child.route);
+                                  setNavOpen(false);
+                                  closeFlyout();
+                                }}
+                              >
+                                {child.icon}
+                                {child.label}
+                              </button>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </div>
+                  )}
               </li>
-              {secondaryNav.map((item, index) => (
+              {secondaryNav.map((item) => (
                 <li key={item.label}>
                   <button
                     type="button"
@@ -402,17 +472,11 @@ function App() {
                     onClick={item.onClick}
                   >
                     {item.icon}
-                    {item.label}
-                    <span className="nav-index">{item.disabled ? 'LATER' : `0${index + 2}`}</span>
+                    <span className="nav-text">{item.label}</span>
                   </button>
                 </li>
               ))}
             </ul>
-          </div>
-
-          <div className="sidebar-foot">
-            <span className="sidebar-foot-label">Pass 2 · Report review</span>
-            Stored reports are retrieved on demand. No investigation history is kept.
           </div>
         </aside>
 
@@ -421,16 +485,21 @@ function App() {
             <button
               type="button"
               className="menu-button"
-              onClick={() => setNavOpen(true)}
-              aria-label="Open navigation"
-              aria-expanded={navOpen}
+              onClick={() => {
+                if (isMobile) setNavOpen(true);
+                else setNavCollapsed((collapsed) => !collapsed);
+              }}
+              aria-label={
+                isMobile
+                  ? 'Open navigation'
+                  : navCollapsed
+                    ? 'Show navigation'
+                    : 'Hide navigation'
+              }
+              aria-expanded={isMobile ? navOpen : !navCollapsed}
             >
               <Menu aria-hidden="true" size={18} />
             </button>
-            <div>
-              <h1 className="topbar-title">Investigation command</h1>
-              <p className="topbar-sub">Neural Sentinel · Threat intake</p>
-            </div>
             <div className="topbar-status">
               <Chip tone="neutral" icon={<LockKeyhole aria-hidden="true" size={13} />}>
                 Local API
@@ -626,26 +695,21 @@ function App() {
               >
                 <div className="surface-head">
                   <div>
-                    <h3 className="surface-title" id="mailbox-title">Mailbox workspace</h3>
+                    <h3 className="surface-title" id="mailbox-title">Mailbox connection</h3>
                     <p className="surface-sub">IMAPS · app password · polled every 60 s</p>
                   </div>
                   <span className="surface-icon"><Mail aria-hidden="true" size={17} /></span>
                 </div>
 
                 <MailboxConnection onChanged={() => setLookupKey((value) => value + 1)} />
-
-                <div className="mailbox-workspace__list">
-                  <MailboxInbox
-                    refreshKey={lookupKey}
-                    disabled={busy}
-                    onSelect={(uuid) => {
-                      void report.load(uuid);
-                    }}
-                  />
-                </div>
               </section>
               )}
 
+              {/* The report state survives a route change, so gate on the current
+                  route: without this, a result from the upload page stays visible
+                  on the mailbox page and vice versa. */}
+              {route !== 'home' && (
+              <div className="report-slot" ref={reportHostRef}>
               <InvestigationReportCard
                 reportState={report.state}
                 uploadBusy={busy}
@@ -657,72 +721,72 @@ function App() {
                 }}
                 onCancel={report.cancel}
               />
-            </div>
-
-            <section
-              className="uuid-panel enter"
-              ref={reportRef}
-              aria-labelledby="investigation-id-title"
-              hidden={route !== 'upload'}
-            >
-              <div className="surface-head">
-                <div>
-                  <h3 className="surface-title" id="investigation-id-title">Evidence reference</h3>
-                  <p className="surface-sub">Automatic UUID · advanced manual lookup · in-memory only</p>
-                </div>
-                <span className="surface-icon surface-icon--violet"><FileText aria-hidden="true" size={17} /></span>
               </div>
-
-              {result ? (
-                <>
-                  <div className="feedback feedback--success" role="status" aria-live="polite">
-                    <CheckCircle2 aria-hidden="true" size={17} />
-                    <div>
-                      <strong>Upload accepted · status {result.status}</strong>
-                      <p>The investigation report was requested automatically. This UUID is retained for advanced recovery.</p>
-                    </div>
-                  </div>
-                  <div className="uuid-row">
-                    <code className="uuid-code">{result.id}</code>
-                    <button type="button" className="link-button" onClick={copyId}>
-                      <Copy aria-hidden="true" size={13} /> {copied ? 'Copied' : 'Copy'}
-                    </button>
-                  </div>
-                  {(result.sha256 || result.sizeBytes !== undefined) && (
-                    <div className="meta-grid">
-                      {result.sha256 && <span>SHA-256 · {result.sha256}</span>}
-                      {result.sizeBytes !== undefined && <span>RECEIVED · {formatBytes(result.sizeBytes)}</span>}
-                    </div>
-                  )}
-                </>
-              ) : (
-                <div className="empty-state">
-                  <h3>No investigation ID yet</h3>
-                  <p>
-                    A successful upload shows its UUID above. You can also enter any known evidence
-                    UUID in the lookup below to retrieve its stored report. Failed uploads never
-                    produce an ID here.
-                  </p>
-                </div>
               )}
 
-              <details className="advanced-lookup">
-                <summary>Advanced: retrieve an existing evidence UUID</summary>
-                <InvestigationLookup
-                  loading={report.state.status === 'loading' || busy}
-                  resetKey={lookupKey}
-                  onLoad={(uuid) => {
-                    void report.load(uuid);
-                  }}
-                />
-              </details>
-            </section>
+              {/* Uploads are this page's own history: mailbox mail is listed on
+                  the mailbox page, and neither panel shows the other's rows. */}
+              {route === 'upload' && (
+              <section
+                className="surface surface--full enter"
+                aria-labelledby="report-history-title"
+              >
+                <div className="surface-head">
+                  <div>
+                    <h3 className="surface-title" id="report-history-title">Report history</h3>
+                    <p className="surface-sub">Uploaded evidence · newest first</p>
+                  </div>
+                  <span className="surface-icon"><ScrollText aria-hidden="true" size={17} /></span>
+                </div>
 
-            {report.state.status === 'loaded' && (
-              <div className="full-report-wrapper" ref={fullReportRef} id="full-report">
-                <ReportView bundle={report.state.bundle} />
-              </div>
-            )}
+                <MailboxInbox
+                  source="upload"
+                  refreshKey={lookupKey}
+                  disabled={busy || report.state.status === 'loading'}
+                  onInvestigate={(uuid) => {
+                    void report.investigate(uuid).then(() => scrollToReport());
+                  }}
+                  investigatingUuid={
+                    report.state.status === 'loading' ? report.state.uuid : null
+                  }
+                />
+              </section>
+              )}
+
+              {/* Full-width row beneath the connection and report cards. It
+                  only lists evidence; investigation starts per message. */}
+              {route === 'mailbox' && (
+              <section
+                className="surface surface--mount surface--full enter"
+                aria-labelledby="mailbox-inbox-title"
+              >
+                <div className="surface-head">
+                  <div>
+                    <h3 className="surface-title" id="mailbox-inbox-title">Mailbox inbox</h3>
+                    <p className="surface-sub">Mail collected from the connected mailbox · newest first</p>
+                  </div>
+                  <span className="surface-icon"><Inbox aria-hidden="true" size={17} /></span>
+                </div>
+
+                <MailboxInbox
+                  source="mailbox"
+                  refreshKey={lookupKey}
+                  disabled={busy || report.state.status === 'loading'}
+                  onInvestigate={(uuid) => {
+                    // Collection does not investigate, so this is the action that
+                    // produces the score. The report endpoint is read afterwards,
+                    // and the card is brought into view so the result is visible.
+                    void report.investigate(uuid).then(() => scrollToReport());
+                  }}
+                  investigatingUuid={
+                    report.state.status === 'loading' ? report.state.uuid : null
+                  }
+                />
+              </section>
+              )}
+
+            </div>
+
           </main>
         </div>
       </div>

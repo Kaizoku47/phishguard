@@ -143,9 +143,67 @@ describe('InvestigationReportCard', () => {
     expect(screen.getByText('low')).toBeTruthy();
   });
 
-  it('does not offer a functional PDF download', () => {
+  it('summarises the narrative instead of printing the whole thing', () => {
+    const { container } = renderCard({
+      status: 'loaded',
+      uuid: UUID,
+      bundle: bundle({
+        report: report({ narrative: 'AI text', narrative_status: 'available' }),
+      }),
+    });
+
+    // The full text stays in the DOM (the report page needs it); the card
+    // clamps it visually through the .report-summary-text wrapper. jsdom does
+    // not load global.css, so the clamp itself is asserted in the browser.
+    const wrapper = container.querySelector('.report-summary-text') as HTMLElement;
+    expect(wrapper).not.toBeNull();
+    expect(wrapper.querySelector('.investigation-summary')?.textContent).toBe('AI text');
+  });
+
+  it('offers See more for a long summary and toggles it', () => {
+    const long = 'A'.repeat(831);
+    renderCard({
+      status: 'loaded',
+      uuid: UUID,
+      bundle: bundle({ report: report({ narrative: long, narrative_status: 'available' }) }),
+    });
+
+    const toggle = screen.getByRole('button', { name: /See more/i });
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+
+    fireEvent.click(toggle);
+
+    const expanded = screen.getByRole('button', { name: /See less/i });
+    expect(expanded.getAttribute('aria-expanded')).toBe('true');
+    expect(screen.getByText(long, { exact: false })).toBeTruthy();
+  });
+
+  it('hides the toggle when the summary is already short', () => {
+    renderCard({
+      status: 'loaded',
+      uuid: UUID,
+      bundle: bundle({ report: report({ narrative: 'Short.', narrative_status: 'available' }) }),
+    });
+
+    expect(screen.queryByRole('button', { name: /See more/i })).toBeNull();
+  });
+
+  it('shortens the UUID so it cannot overflow the card', () => {
     renderCard({ status: 'loaded', uuid: UUID, bundle: bundle() });
+
+    // Full value stays available as a tooltip and on the report page.
+    const code = screen.getByTitle(UUID);
+    expect(code.textContent).toBe('5f5f3b1a…71c3');
+    expect(code.textContent).not.toBe(UUID);
+  });
+
+  it('offers no PDF download from the summary card; export lives on the full report', () => {
+    renderCard({ status: 'loaded', uuid: UUID, bundle: bundle() });
+    // The summary card deliberately carries no download button: PDF export is a
+    // full-report action. The old "not implemented" note was removed because the
+    // exporter does exist (report_export router, FullReportPage).
     expect(screen.queryByRole('button', { name: /Download PDF/i })).toBeNull();
-    expect(screen.getByText(/PDF download is not implemented/i)).toBeTruthy();
+    expect(screen.queryByText(/PDF download is not implemented/i)).toBeNull();
+    expect(screen.getByRole('button', { name: /View Full Report/i })).toBeTruthy();
   });
 });

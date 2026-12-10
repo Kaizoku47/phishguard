@@ -1,4 +1,5 @@
-import { AlertTriangle, CheckCircle2, LoaderCircle, ScanLine, Search } from 'lucide-react';
+import { useState } from 'react';
+import { AlertTriangle, ChevronDown, LoaderCircle, ScanLine, Search } from 'lucide-react';
 import type { InvestigationBundle } from '../../api/types';
 import type { ReportState } from '../../hooks/useInvestigationReport';
 import { safeApiMessage } from '../../utils/api-messages';
@@ -16,6 +17,11 @@ function countDistinctDomains(bundle: InvestigationBundle): number {
     ?.map((link) => link.host)
     .filter((host): host is string => typeof host === 'string' && host.length > 0) ?? [];
   return new Set(hosts.map((host) => host.toLowerCase())).size;
+}
+
+/** First 8 and last 4 characters: enough to recognise, never enough to overflow. */
+function shortId(uuid: string): string {
+  return uuid.length > 16 ? `${uuid.slice(0, 8)}…${uuid.slice(-4)}` : uuid;
 }
 
 const AI_NARRATIVE_UNAVAILABLE =
@@ -47,7 +53,15 @@ export default function InvestigationReportCard({
   const error = reportState.status === 'error' ? reportState : null;
   const bundle = loaded?.bundle ?? null;
   const partial = (bundle?.warnings.length ?? 0) > 0;
+  const threatIndicators =
+    bundle?.report.signals.filter((signal) => signal.evaluated && signal.contribution > 0).length ??
+    0;
   const summary = bundle ? reportSummary(bundle) : null;
+  const [summaryExpanded, setSummaryExpanded] = useState(false);
+
+  // Long model output is clamped to four lines; the toggle reveals the rest.
+  // Short summaries get no toggle, so nothing claims to hide text it does not.
+  const summaryIsLong = (summary?.length ?? 0) > 240;
 
   return (
     <section
@@ -80,36 +94,80 @@ export default function InvestigationReportCard({
         </div>
       ) : bundle ? (
         <div className="investigation-report-summary" aria-live="polite">
-          <div className="report-summary-head">
-            <span className={`risk-badge risk-badge--${bundle.report.risk_band}`}>
-              {bundle.report.risk_band}
-            </span>
-            {partial && <span className="status-chip status-chip--waiting">Partial</span>}
-          </div>
-          <div className="risk-score-block">
-            <span className="meta-label">Risk score</span>
-            <strong className="risk-score">{bundle.report.score}</strong>
-            <span className="risk-score-max">/ 100</span>
-          </div>
-
-          <dl className="report-summary-grid">
-            <div><dt>Sender</dt><dd>{bundle.metadata.from_address ?? 'Not available'}</dd></div>
-            <div><dt>Subject</dt><dd>{bundle.metadata.subject ?? 'Not available'}</dd></div>
-            <div><dt>URLs</dt><dd>{bundle.metadata.links?.length ?? 0}</dd></div>
-            <div><dt>Domains</dt><dd>{countDistinctDomains(bundle)}</dd></div>
-            <div><dt>Threat indicators</dt><dd>{bundle.report.signals.filter((s) => s.evaluated && s.contribution > 0).length}</dd></div>
-            <div><dt>Attachments</dt><dd>{bundle.attachments.items.length}</dd></div>
-            <div><dt>Evidence UUID</dt><dd><code>{bundle.report.email_id}</code></dd></div>
-          </dl>
-
-          {summary && <p className="investigation-summary">{summary}</p>}
-
-          <div className="actions">
+          {/* One verdict block: the number, the band and the caveat belong
+              together, not stacked as three separate rows. */}
+          <div className="report-verdict">
+            <div className="report-verdict__score">
+              <span className="meta-label">Risk score</span>
+              <p className="report-verdict__value">
+                <strong className="risk-score">{bundle.report.score}</strong>
+                <span className="risk-score-max">/ 100</span>
+                <span className={`risk-badge risk-badge--${bundle.report.risk_band}`}>
+                  {bundle.report.risk_band}
+                </span>
+                {partial && <span className="status-chip status-chip--waiting">Partial</span>}
+              </p>
+            </div>
             <button type="button" className="btn btn--primary" onClick={onViewFullReport}>
               <Search aria-hidden="true" size={15} />
               View Full Report
             </button>
           </div>
+
+          {/* Identity: the two things that say which message this is. */}
+          <dl className="report-facts">
+            <div>
+              <dt>Sender</dt>
+              <dd>{bundle.metadata.from_address ?? 'Not available'}</dd>
+            </div>
+            <div>
+              <dt>Subject</dt>
+              <dd>{bundle.metadata.subject ?? 'Not available'}</dd>
+            </div>
+          </dl>
+
+          {/* Counts: a single strip, ruled rather than boxed. */}
+          <dl className="report-counts">
+            <div><dt>URLs</dt><dd>{bundle.metadata.links?.length ?? 0}</dd></div>
+            <div><dt>Domains</dt><dd>{countDistinctDomains(bundle)}</dd></div>
+            <div><dt>Indicators</dt><dd>{threatIndicators}</dd></div>
+            <div><dt>Attachments</dt><dd>{bundle.attachments.items.length}</dd></div>
+          </dl>
+
+          <div className="report-reference">
+            <dt>Evidence UUID</dt>
+            <dd><code title={bundle.report.email_id}>{shortId(bundle.report.email_id)}</code></dd>
+          </div>
+
+          {/* The narrative is model output and can run to thousands of
+              characters. Clamped here; the full text is on the report page. */}
+          {summary && (
+            <div className="report-summary-text">
+              <p className="meta-label">AI summary</p>
+              <p
+                className={`investigation-summary${summaryExpanded ? ' is-expanded' : ''}`}
+                id="report-summary-body"
+              >
+                {summary}
+              </p>
+              {summaryIsLong && (
+                <button
+                  type="button"
+                  className="link-button report-summary-toggle"
+                  onClick={() => setSummaryExpanded((open) => !open)}
+                  aria-expanded={summaryExpanded}
+                  aria-controls="report-summary-body"
+                >
+                  {summaryExpanded ? 'See less' : 'See more'}
+                  <ChevronDown
+                    aria-hidden="true"
+                    size={13}
+                    className={`report-summary-toggle__icon${summaryExpanded ? ' is-open' : ''}`}
+                  />
+                </button>
+              )}
+            </div>
+          )}
         </div>
       ) : error ? (
         <div className="report-state report-state--error" role="alert">
@@ -137,12 +195,6 @@ export default function InvestigationReportCard({
         </div>
       )}
 
-      {!processing && (
-        <p className="panel-note">
-          <CheckCircle2 aria-hidden="true" size={13} />
-          PDF download is not implemented in this phase.
-        </p>
-      )}
     </section>
   );
 }

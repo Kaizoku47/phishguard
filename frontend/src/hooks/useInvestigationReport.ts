@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { fetchInvestigation, toApiError, type ApiError } from '../api/client';
+import {
+  analyseThenFetchInvestigation,
+  fetchInvestigation,
+  toApiError,
+  type ApiError,
+} from '../api/client';
 import type { InvestigationBundle } from '../api/types';
 
 export type ReportState =
@@ -11,7 +16,10 @@ export type ReportState =
 
 export interface InvestigationController {
   state: ReportState;
+  /** Read the stored report for a message that was already investigated. */
   load: (uuid: string) => Promise<void>;
+  /** Investigate a message first, then read its report. */
+  investigate: (uuid: string) => Promise<void>;
   cancel: () => void;
   reset: () => void;
 }
@@ -31,14 +39,14 @@ export function useInvestigationReport(): InvestigationController {
     setState({ status: 'idle' });
   }, [cancel]);
 
-  const load = useCallback(
-    async (uuid: string) => {
+  const run = useCallback(
+    async (uuid: string, fetchBundle: (uuid: string, signal: AbortSignal) => Promise<InvestigationBundle>) => {
       cancel();
       const active = new AbortController();
       controller.current = active;
       setState({ status: 'loading', uuid });
       try {
-        const bundle = await fetchInvestigation(uuid, active.signal);
+        const bundle = await fetchBundle(uuid, active.signal);
         if (active.signal.aborted) return;
         setState({ status: 'loaded', uuid, bundle });
       } catch (error) {
@@ -53,7 +61,13 @@ export function useInvestigationReport(): InvestigationController {
     [cancel],
   );
 
+  const load = useCallback((uuid: string) => run(uuid, fetchInvestigation), [run]);
+  const investigate = useCallback(
+    (uuid: string) => run(uuid, analyseThenFetchInvestigation),
+    [run],
+  );
+
   useEffect(() => cancel, [cancel]);
 
-  return { state, load, cancel, reset };
+  return { state, load, investigate, cancel, reset };
 }
