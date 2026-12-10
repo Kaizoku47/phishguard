@@ -4,6 +4,8 @@ import type {
   EmailStatus,
   IntegrityStatus,
   InvestigationBundle,
+  MailboxConnectRequest,
+  MailboxStatus,
   ParsedMetadata,
   PdfDownload,
   Report,
@@ -98,14 +100,60 @@ function endpoint(path: string, uuid: string): string {
   return `/api/v1/emails/${encodeURIComponent(uuid)}${path}`;
 }
 
+async function postJson<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      credentials: 'omit',
+      body: JSON.stringify(body),
+      signal,
+    });
+  } catch (error) {
+    if (signal?.aborted || (error instanceof DOMException && error.name === 'AbortError')) {
+      throw error;
+    }
+    throw new ApiError('network', null, 'Network error. Confirm the local API is running and retry.');
+  }
+
+  const payload: unknown = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new ApiError(
+      kindForStatus(response.status),
+      response.status,
+      detailFromBody(payload, `Request failed (HTTP ${response.status}).`),
+    );
+  }
+  return payload as T;
+}
+
+export function fetchMailboxStatus(signal?: AbortSignal): Promise<MailboxStatus> {
+  return getJson<MailboxStatus>('/api/v1/mailbox/status', signal);
+}
+
+export function connectMailbox(
+  request: MailboxConnectRequest,
+  signal?: AbortSignal,
+): Promise<MailboxStatus> {
+  return postJson<MailboxStatus>('/api/v1/mailbox/connect', request, signal);
+}
+
+export function disconnectMailbox(signal?: AbortSignal): Promise<{ connected: boolean }> {
+  return postJson<{ connected: boolean }>('/api/v1/mailbox/disconnect', {}, signal);
+}
+
 export function fetchEmailList(
-  options: { limit?: number; offset?: number } = {},
+  options: { limit?: number; offset?: number; source?: 'upload' | 'mailbox' } = {},
   signal?: AbortSignal,
 ): Promise<EmailListResponse> {
   const params = new URLSearchParams({
     limit: String(options.limit ?? 25),
     offset: String(options.offset ?? 0),
   });
+  // The mailbox inbox and the report history each own one origin; without this
+  // filter both panels would list the same messages.
+  if (options.source) params.set('source', options.source);
   return getJson<EmailListResponse>(`/api/v1/emails?${params.toString()}`, signal);
 }
 
@@ -174,6 +222,21 @@ function warningFor(label: string, error: unknown): string {
     return `${label} unavailable: ${safeApiMessage(error.status, error.kind)}`;
   }
   return `${label} unavailable: ${safeApiMessage(null, 'server')}`;
+}
+
+/**
+ * Ask the backend to investigate one stored message, then load its report.
+ *
+ * Collection and detection are separate now: a mailbox message arrives parsed
+ * but unscored, so this POST is what produces the deterministic result. The
+ * report fetch that follows returns it in the same shape the upload flow uses.
+ */
+export async function analyseThenFetchInvestigation(
+  uuid: string,
+  signal?: AbortSignal,
+): Promise<InvestigationBundle> {
+  await postJson<{ id: string }>(`/api/v1/emails/${encodeURIComponent(uuid)}/analyze`, {}, signal);
+  return fetchInvestigation(uuid, signal);
 }
 
 export async function fetchInvestigation(

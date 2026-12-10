@@ -31,6 +31,9 @@ class SignalSchema(BaseModel):
     contribution: int
     reason: str
     evaluated: bool
+    # Optional so a stored row written before categories existed still
+    # deserializes; new rows always carry it.
+    category: str | None = None
 
 
 class MissingEvidenceSchema(BaseModel):

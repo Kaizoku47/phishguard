@@ -82,8 +82,13 @@ class MailboxPoller:
 
     # -- cursor -------------------------------------------------------------
 
-    async def _cursor(self) -> MailboxCursor:
-        """Load or create the cursor row for the configured folder."""
+    async def _cursor(self) -> tuple[MailboxCursor, bool]:
+        """Load or create the cursor row. Returns ``(row, created)``.
+
+        A new row starts at UID 0. The caller moves it to the newest UID before
+        the first search unless history import was requested, so a large mailbox
+        does not crawl years of old mail before reaching today's.
+        """
         folder = self._settings.mailbox_folder
         async with self._session_factory() as session, session.begin():
             row = await session.scalar(
@@ -93,7 +98,8 @@ class MailboxPoller:
                 row = MailboxCursor(folder=folder, uidvalidity=0, last_uid=0)
                 session.add(row)
                 await session.flush()
-            return row
+                return row, True
+            return row, False
 
     async def _save_cursor(self, *, uidvalidity: int, last_uid: int, ingested: int = 0) -> None:
         folder = self._settings.mailbox_folder
@@ -140,7 +146,7 @@ class MailboxPoller:
 
     async def _poll_locked(self) -> dict[str, int]:
         counters = {"found": 0, "ingested": 0, "duplicates": 0, "failed": 0, "skipped": 0}
-        cursor = await self._cursor()
+        cursor, fresh = await self._cursor()
         last_uid = cursor.last_uid
         uidvalidity = cursor.uidvalidity
 
@@ -156,6 +162,16 @@ class MailboxPoller:
                     )
                     last_uid = 0
                 uidvalidity = current_validity
+                if fresh and not self._settings.mailbox_import_history:
+                    # Start where the mailbox is now. Without this, a first
+                    # connection to a large account ingests from the oldest
+                    # message and can take hours to reach new mail.
+                    newest = live.max_uid()
+                    last_uid = newest
+                    logger.info(
+                        "mailbox first run: starting after UID %s (history import is off)",
+                        newest,
+                    )
                 await self._save_cursor(uidvalidity=uidvalidity, last_uid=last_uid)
 
                 with live.read_only():
@@ -236,6 +252,12 @@ class MailboxPoller:
                 self._session_factory,
                 self._semaphore,
                 source=SOURCE_MAILBOX,
+                # Collection only. The inbox lists the message; the operator
+                # starts its investigation from the UI, which calls
+                # POST /emails/{id}/analyze. Polling therefore costs one fetch
+                # per message instead of a score, an OTX/RDAP round-trip and an
+                # AI narrative for every newsletter in the mailbox.
+                investigate=False,
             )
         except Exception as exc:  # noqa: BLE001 - classified below
             # A staging or parse rejection is permanent for this message; a

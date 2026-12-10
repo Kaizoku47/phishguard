@@ -265,8 +265,28 @@ Notes for operators:
 - Polling is one cycle at a time. The cursor advances per message, so a restart
   or a transient failure never skips a message, and a digest check prevents a
   duplicate when the folder is re-scanned.
+- **A first connection starts at the newest message**, not at the oldest. On a
+  large mailbox, walking history first means hours of old mail before today's;
+  set `PHISHGUARD_MAILBOX_IMPORT_HISTORY=true` to backfill instead. Backfill is
+  paced by `PHISHGUARD_MAILBOX_MAX_PER_POLL` and safe to interrupt.
+- Folder names are sent as IMAP quoted strings, so `[Gmail]/All Mail` and other
+  names containing spaces or brackets work.
 - The manual, end-to-end checklist lives in
   [MAILBOX-CHECKLIST.md](MAILBOX-CHECKLIST.md).
+
+### Connecting from the web UI
+
+An operator does not have to edit `.env`. Open the workspace, expand
+"Connect a mailbox" and enter the mail server, address and app password. The
+backend proves the login with one IMAPS connection, then stores it in
+`$XDG_CONFIG_HOME/phishguard/mailbox.json` (override with
+`PHISHGUARD_MAILBOX_CREDENTIALS_PATH`), mode `0600`, outside the repository, and
+starts polling without a restart. `Disconnect` deletes that file and stops the
+poller.
+
+The file holds the password in clear text, the same trust level as `.env`; it is
+not a vault. Values in `.env` still apply when no stored file exists, and a
+stored file overrides them at startup.
 
 ## 9. Third-party skills and licensing
 

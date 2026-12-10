@@ -64,10 +64,37 @@ class ImapSession:
     folder: str
     _selected: bool = field(default=False, repr=False)
 
+    def _folder(self) -> str:
+        """The folder name quoted for IMAP.
+
+        Names such as ``[Gmail]/All Mail`` contain characters the IMAP grammar
+        treats as special, so they must be sent as a quoted string. INBOX
+        happens to work unquoted, which is why this stayed hidden until a
+        non-default folder was configured.
+        """
+        return quote_mailbox(self.folder)
+
+    def max_uid(self) -> int:
+        """The highest UID currently in the folder, or 0 when it is empty."""
+        try:
+            typ, data = self.connection.uid("SEARCH", None, "ALL")  # type: ignore[arg-type]
+        except (IMAP_ERROR, OSError):
+            raise MailboxError("search_failed") from None
+        if typ != "OK":
+            raise MailboxError("search_failed")
+        highest = 0
+        for chunk in data or []:
+            if not isinstance(chunk, bytes):
+                continue
+            for token in chunk.split():
+                if token.isdigit():
+                    highest = max(highest, int(token))
+        return highest
+
     def uidvalidity(self) -> int:
         """The folder's UIDVALIDITY value."""
         try:
-            typ, data = self.connection.status(self.folder, "(UIDVALIDITY)")
+            typ, data = self.connection.status(self._folder(), "(UIDVALIDITY)")
         except (IMAP_ERROR, OSError):
             raise MailboxError("uidvalidity_failed") from None
         if typ != "OK" or not data or not data[0]:
@@ -83,7 +110,7 @@ class ImapSession:
     def read_only(self) -> Iterator[None]:
         """Select the folder read-only for the duration of the block."""
         try:
-            typ, _ = self.connection.select(self.folder, readonly=True)
+            typ, _ = self.connection.select(self._folder(), readonly=True)
         except (IMAP_ERROR, OSError):
             raise MailboxError("select_failed") from None
         if typ != "OK":
@@ -151,6 +178,17 @@ class ImapSession:
                     raise MailboxError("empty_message")
                 return FetchedMessage(uid=uid, size_bytes=len(payload), payload=payload)
         raise MailboxError("fetch_failed")
+
+
+def quote_mailbox(name: str) -> str:
+    """Quote an IMAP mailbox name.
+
+    A quoted string is always valid, so this is applied unconditionally rather
+    than guessing which characters need it. Backslash and double quote are the
+    only characters the quoted form requires escaping.
+    """
+    escaped = name.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
 
 
 def _build_ssl_context() -> ssl.SSLContext:
@@ -244,5 +282,6 @@ __all__ = [
     "ImapSession",
     "MailboxError",
     "connect",
+    "quote_mailbox",
     "session",
 ]

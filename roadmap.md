@@ -228,16 +228,16 @@ manual browser acceptance is claimed.
 
 | Area | Status | Reason |
 |---|---|---|
-| Frontend CI job | BLOCKED | Job and guard exist, but frontend is untracked in Git; remote CI cannot validate delivered frontend |
-| Clean-checkout installation reproducibility | NEEDS REVIEW | Source export was tested in earlier correction passes; final Git checkout after F-02 is not available |
+| Frontend CI job | COMPLETE | Frontend is tracked in Git and the `frontend` job runs on every push; run 47769571840 on `main` (2026-12-07) is green with 11 successful steps: checkout, delivery/toolchain guard, npm ci, unit tests, TypeScript check, production build, dependency audit and the acceptance summary |
+| Clean-checkout installation reproducibility | NEEDS REVIEW | Source export was tested in earlier correction passes; the frontend is now Git-delivered and CI-validated, so the remaining work is a local fresh-clone walkthrough |
 | Manual end-to-end browser acceptance on final checkout | NEEDS REVIEW | Browser checks were performed in earlier passes, but not on a final Git-delivered, authentication-free checkout |
 
 ### Incomplete work
 
 | Area | Status | Detail |
 |---|---|---|
-| F-02 frontend Git delivery | BLOCKED | 44 frontend files untracked; owner authorization required |
-| F-03 frontend CI activation | BLOCKED | Depends on F-02 |
+| F-02 frontend Git delivery | COMPLETE | Closed 2026-12-08: `git ls-files frontend` returns 66 tracked files with no `node_modules`, `dist`, `.env`, cache or `tsbuildinfo` entry; delivered through merged PRs #17, #26 and #27 |
+| F-03 frontend CI activation | COMPLETE | Closed 2026-12-08: `frontend` CI job green on `main`, run 47769571840 (2026-12-07), 11/11 steps including install, unit tests, tsc, build and dependency audit |
 | F-04 CORS DELETE | DEFERRED | No current cross-origin DELETE requirement |
 | F-07 bounded intel DNS | COMPLETE | Closed 2026-12-04: resolution runs on a bounded pool and the caller waits at most `PHISHGUARD_INTEL_TIMEOUT_SECONDS`; late answers are discarded. Architecture §16.2; regression test fails on the unbounded path |
 | F-08 `original_filename` | DEFERRED | No trusted source from raw `.eml`; current null behavior preserved |
@@ -255,14 +255,10 @@ manual browser acceptance is claimed.
 
 Blocked items require an owner decision or action. Do not work around them with fake files, skipped CI steps or Git staging.
 
-1. F-02 — authorize Git delivery of `frontend/`.
-2. F-03 — confirm frontend CI passes after delivery.
-3. Production deployment — supply real hostnames, TLS termination, secrets, PostgreSQL and persistent evidence storage.
+1. Production deployment — supply real hostnames, TLS termination, secrets, PostgreSQL and persistent evidence storage.
 
 ### Unknown or unverified work
 
-- Remote GitHub Actions execution. Only YAML parsing, workflow structure and guard-script tests were executed locally.
-- Final Git checkout after frontend delivery.
 - Any live threat-intelligence or NVIDIA NIM provider call. Tests use mocks and fixtures.
 - Non-latin font rendering; only latin OFL subsets are self-hosted.
 - Production CSP violation profile; CSP remains report-only.
@@ -277,7 +273,7 @@ These are proposed delivery phases. They do not renumber or rewrite historical m
 
 Goal: finish outstanding acceptance and delivery closure for Milestone 2.3.
 
-- Reconcile F-02 and F-03.
+- Reconcile F-02 and F-03 (closed 2026-12-08, see the F-02/F-03 rows above).
 - Record the owner-approved 2026-11-27 local-use authentication change and verify it on the final checkout.
 - Record formal disposition of deferred Low/Informational findings.
 - Verify architecture and implementation consistency after the F-10 amendment.
@@ -327,8 +323,8 @@ Priorities: CRITICAL blocks release or evidence integrity; HIGH blocks acceptanc
 
 | ID | Task | Status | Priority | Dependencies | Acceptance criteria | Verification method |
 |---|---|---|---|---|---|---|
-| R-01 | Deliver `frontend/` through Git | BLOCKED | CRITICAL | Owner authorization | All 44 intended frontend files tracked; no `node_modules`, `dist`, `.env`, caches or `tsbuildinfo` staged | `git status --short`; `git ls-files frontend`; review proposed manifest |
-| R-02 | Activate frontend CI after delivery | BLOCKED | HIGH | R-01 | Frontend job runs npm ci, tests, tsc, build, audit; guard reports tracked state | GitHub Actions run; local guard tests already pass |
+| R-01 | Deliver `frontend/` through Git | COMPLETE | CRITICAL | Owner authorization | All tracked frontend files present; no `node_modules`, `dist`, `.env`, caches or `tsbuildinfo` staged | Merged PRs #17, #26, #27; `git ls-files frontend` returns 66 files, 0 under `node_modules`; `git status --short` clean of stray frontend artefacts |
+| R-02 | Activate frontend CI after delivery | COMPLETE | HIGH | R-01 | Frontend job runs npm ci, tests, tsc, build, audit; guard reports tracked state | GitHub Actions run 47769571840 on `main` (2026-12-07): the `frontend` job is green, 11/11 steps including install, unit tests, TypeScript check, production build and dependency audit |
 | R-03 | Record dispositions for F-04, F-07, F-08 | NEEDS REVIEW | MEDIUM | Owner review (F-07 closed 2026-12-04) | Each finding marked accepted, deferred with rationale, or scheduled | Review finding matrix and owner decision note |
 | R-04 | Confirm F-10 architecture amendment | COMPLETE | LOW | None | §7.3, §9.1, §9.6 and §20.3 describe descriptor-anchored no-overwrite publication; revision number unchanged | Architecture diff and final hash in F-10 review package |
 | R-05 | Maintain reproducible source archive | COMPLETE | MEDIUM | None | `--repo-root` supported; default root derived from script; deterministic hashes; required files included | `backend/scripts/build_source_archive.py`; 4 packaging tests |
@@ -369,32 +365,37 @@ Priorities: CRITICAL blocks release or evidence integrity; HIGH blocks acceptanc
 | R-30 | Define tag/release criteria | NOT STARTED | HIGH | Owner approval | Clear criteria for version tag; no Git action taken in roadmap | Document review |
 | R-31 | Decide deferred findings | NEEDS REVIEW | MEDIUM | Owner review (F-07 closed; trusted auth-results ingestion deferred by owner 2026-12-04, architecture §16.2) | F-04, F-07, F-08, F-11, F-16 accepted or scheduled | Decision record |
 | R-32 | Production deployment decision | NOT STARTED | CRITICAL | Real infrastructure, owner approval | Separate authorization; not part of source release | Deployment checklist, not executed here |
-| R-33 | Prepare owner-only Git delivery plan | IN PROGRESS | HIGH | R-01 | Proposed manifest and commands available; no `git add` or commit performed | Delivery-readiness package |
+| R-33 | Prepare owner-only Git delivery plan | COMPLETE | HIGH | R-01 | Frontend delivered through Git with R-01/R-02 evidence; no further `git add` performed for unrelated local tooling | `git ls-files frontend` (66 tracked); CI run 47769571840 |
 | R-34 | Remove application-level bearer authentication | COMPLETE | HIGH | Owner approval | Auth module/dependency/handler/config/bootstrap script and auth-only tests removed; frontend opens without login; localhost binding, CORS, headers, upload, parser, SSRF and evidence controls unchanged; dated architecture record added | Backend 622 tests, frontend 98 tests, Ruff/format, tsc, build, alembic check, pip-audit and npm audit executed here; source inspection |
 | R-35 | F-01 Host-header validation | COMPLETE | HIGH | Owner approval | Real Host header parsed as authority; `127.0.0.1`, `localhost` and `[::1]` accepted only on configured port; duplicate, malformed, arbitrary and attacker-suffix authorities rejected; forwarded-host headers ignored; rejected requests never reach state-changing logic | Focused guard tests, full backend suite and source inspection |
 | R-37 | Mailbox ingestion over IMAPS | IMPLEMENTED | HIGH | Owner approval | Disabled by default; XOAUTH2 or app password; cursor + digest dedupe; audited skips; trusted auth evidence only from a validated provider | 27 trust tests, 14 transport tests, 12 polling tests, 4 end-to-end scoring tests, list-endpoint tests; mocked IMAP only |
-| R-38 | Provider validation for authentication trust | BLOCKED | HIGH | A real mailbox run | Only `mx.google.com` is in `VALIDATED_TRUST_BOUNDARY_PROVIDERS`; every other provider must stay unverified until someone completes `docs/MAILBOX-CHECKLIST.md` | Manual checklist, not executed here |
+| R-38 | Provider validation for authentication trust | COMPLETE (Gmail only) | HIGH | None for Gmail; a real mailbox for any other provider | **Gmail verified 2026-12-07 on real mail.** (1) External message from `hermes676@agentmail.to` ingested; Gmail wrote its own topmost header (`mx.google.com; dkim=pass; spf=pass; dmarc=pass p=REJECT`); report showed `auth_results_verified` at 0 points, `auth_status: verified`. (2) Forged-header probe: `Authentication-Results: mx.google.com; …; dmarc=fail` was present in the copy AgentMail actually sent (verified in the raw MIME) and **absent** from the message Gmail delivered — the delivered message carried exactly one AR header, Gmail's own. (3) PHISHGUARD scored that message 0 with no `dmarc_fail`, i.e. it trusted Gmail's header and ignored the forgery. Repeat probe with a forged `dmarc=pass`: same result. Every other provider remains unverified until it gets its own run | Raw MIME on both sides, report JSON, `docs/MAILBOX-CHECKLIST.md` |
 | R-36 | F-02 server-side Origin validation | COMPLETE | MEDIUM | Owner approval | State-changing methods accept only explicit CORS origins; `Origin: null`, malformed, wrong scheme/port and subdomains rejected; Origin parsing rejects any whitespace and duplicate Origin headers; missing Origin supported for local non-browser clients; rejections precede route logic | Focused guard tests, full backend suite and source inspection |
+| R-39 | Signal categories for Detection Findings | COMPLETE | LOW | Spec `docs/SPECS/0001-signal-category.md` approved | One `SIGNAL_CATEGORY` lookup table (28 ids); `Signal.category` computed from the id; report endpoint returns `category`, `null` for rows written before categories; no migration; frontend chip filter, default "All"; per-signal timestamps rejected | Backend 808 tests, frontend 204 tests, tsc, build, ruff; architecture record §20 |
 
 ### Task counts
 
 ```text
 By status:
-  COMPLETE       15
-  IMPLEMENTED     0
-  IN PROGRESS     1
+  COMPLETE       20   (19 plain COMPLETE + R-38, which is complete for Gmail only)
+  IMPLEMENTED     1   (R-37 mailbox ingestion, pending provider runs)
+  IN PROGRESS     0
   NOT STARTED     8
-  BLOCKED         3
+  BLOCKED         1   (R-25, waiting on R-03/R-07/R-09/R-10 and owner sign-off)
   NEEDS REVIEW    9
-  TOTAL          36
+  TOTAL          39
 
 By priority:
   CRITICAL        2
-  HIGH           19
+  HIGH           21
   MEDIUM         12
-  LOW             3
-  TOTAL          36
+  LOW             4
+  TOTAL          39
 ```
+
+Counts re-derived from the task table on 2026-12-08 after R-01, R-02 and R-33 were
+closed; the previous tally claimed 36 rows and counted IMPLEMENTED as 0 while the
+table held 38 rows including R-37. R-39 was added 2026-12-10 (signal categories).
 
 ---
 
@@ -567,7 +568,7 @@ After Milestone 2.3 acceptance, prioritize completion, verification and release 
 
 | Phase | Status | Remaining Tasks | Completion Criteria |
 |---|---|---|---|
-| Phase 1 — Milestone 2.3 Completion | IN PROGRESS | R-01, R-02, R-03, R-07, R-09, R-10, R-25, R-31, R-33 | Frontend delivered; CI green; findings dispositioned; architecture and implementation consistent including the 2026-11-27 authentication change and F-01/F-02 localhost guard; final acceptance recorded |
+| Phase 1 — Milestone 2.3 Completion | IN PROGRESS | R-03, R-07, R-09, R-10, R-25, R-31 | Frontend delivered; CI green; findings dispositioned; architecture and implementation consistent including the 2026-11-27 authentication change and F-01/F-02 localhost guard; final acceptance recorded |
 | Phase 2 — Application Verification and Release Readiness | NEEDS REVIEW | R-14, R-15, R-21, R-22, R-23, R-24 | Automated and manual verification complete on delivered checkout; install docs reproducible; security and evidence checks complete |
 | Phase 3 — Final Release and Project Closure | NOT STARTED | R-26, R-27, R-28, R-29, R-30, R-32 | Documentation final; demo and screenshots ready; release notes and tag criteria approved; owner sign-off obtained |
 
@@ -635,5 +636,19 @@ No completion percentage or date is asserted. The tracker is complete when every
              passed, frontend 98 passed, Ruff/format passed. No Host
              validation, middleware ordering, CORS or authentication change. No
              Git delivery operation.
+
+2026-12-08 — Reconciled R-01, R-02 and R-33 with reality: the frontend was
+             delivered through Git and CI has validated it on `main`, so the
+             BLOCKED reasons recorded for F-02/F-03 were stale. Evidence
+             re-executed this session: `git ls-files frontend` returns 66 tracked
+             files with 0 under `node_modules`; PRs #17, #26 and #27 are MERGED;
+             GitHub Actions run 47769571840 on `main` (2026-12-07) is green with
+             the `frontend` job at 11/11 steps (checkout, delivery/toolchain
+             guard, npm ci, unit tests, TypeScript check, production build,
+             dependency audit, acceptance summary). Task table now holds 38 rows;
+             counts corrected to COMPLETE 19, IMPLEMENTED 1, NOT STARTED 8,
+             BLOCKED 1, NEEDS REVIEW 9 (the earlier tally said 36 rows and
+             IMPLEMENTED 0). Closed F-02 and F-03; trimmed the blocked list and
+             Phase 1 dependencies. No code change and no Git delivery operation.
 ```
 

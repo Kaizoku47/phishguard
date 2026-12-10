@@ -245,3 +245,44 @@ def test_evaluate_signals_is_deterministic() -> None:
     first = [signal.as_dict() for signal in evaluate_signals(record, [])]
     second = [signal.as_dict() for signal in evaluate_signals(record, [])]
     assert first == second
+
+
+def test_signal_category_covers_every_weighted_signal() -> None:
+    """A new SIGNAL_WEIGHTS id without a category would render unfiled in the UI."""
+    from app.services.analysis.score import SIGNAL_WEIGHTS
+    from app.services.analysis.signals import DEFAULT_CATEGORY, SIGNAL_CATEGORY
+
+    unfiled = set(SIGNAL_WEIGHTS) - set(SIGNAL_CATEGORY)
+    assert not unfiled, f"signals missing from SIGNAL_CATEGORY: {sorted(unfiled)}"
+    for signal_id in SIGNAL_WEIGHTS:
+        assert SIGNAL_CATEGORY[signal_id] != DEFAULT_CATEGORY
+
+
+def test_signal_category_is_a_function_of_the_id() -> None:
+    from app.services.analysis.signals import DEFAULT_CATEGORY, SIGNAL_CATEGORY, Signal
+
+    assert (
+        Signal(
+            id="dmarc_fail", severity="high", contribution=25, reason="x", evaluated=True
+        ).category
+        == SIGNAL_CATEGORY["dmarc_fail"]
+    )
+
+    # An unfiled id falls back instead of raising, so a new rule can ship
+    # before its category is filed (the invariant test catches it in review).
+    unfiled = Signal(
+        id="some_new_rule", severity="low", contribution=0, reason="x", evaluated=False
+    )
+    assert unfiled.category == DEFAULT_CATEGORY
+    assert unfiled.as_dict()["category"] == DEFAULT_CATEGORY
+
+
+def test_signal_as_dict_includes_category() -> None:
+    from app.services.analysis.signals import Signal
+
+    payload = Signal(
+        id="url_shortener", severity="medium", contribution=12, reason="x", evaluated=True
+    ).as_dict()
+    assert payload["category"] == "url"
+    # Six keys: the original five plus category.
+    assert set(payload) == {"id", "severity", "contribution", "reason", "evaluated", "category"}

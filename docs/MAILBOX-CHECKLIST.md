@@ -91,10 +91,16 @@ it: it means a forged header influenced a verdict.
 3. Replacing a credential: update `backend/.env`, restart, verify a new message
    is ingested. Secrets are `SecretStr` and never returned by the API.
 
+## Validated providers
+
+| Provider | Date | What was proven |
+|---|---|---|
+| Gmail (`mx.google.com`) | 2026-12-07 | Real IMAP session ingested external mail; Gmail wrote its own topmost header; report showed `auth_status: verified`, `auth_results_verified` at 0 points. Forged `dmarc=fail` and forged `dmarc=pass` headers were confirmed present in the raw MIME AgentMail sent and absent from the message Gmail delivered — Gmail stripped them, and PHISHGUARD scored neither. |
+
 ## What is NOT validated
 
-- No real Gmail, Exchange, Dovecot or Fastmail session has been run against this
-  build in its development environment.
+- No Exchange, Dovecot, Fastmail or Zoho session has been run against this
+  build.
 - `mx.google.com` is the only provider in `VALIDATED_TRUST_BOUNDARY_PROVIDERS`.
   Every other provider leaves authentication evidence unverified by design.
 - Microsoft Graph is not implemented; Microsoft mailboxes are reachable only if

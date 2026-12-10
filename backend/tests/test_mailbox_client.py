@@ -283,6 +283,14 @@ def test_a_server_returning_a_different_uid_is_not_trusted(
     assert excinfo.value.reason == "fetch_uid_mismatch"
 
 
+def test_mailbox_names_are_quoted_for_imap() -> None:
+    """``[Gmail]/All Mail`` contains characters IMAP treats as special."""
+    assert client.quote_mailbox("INBOX") == '"INBOX"'
+    assert client.quote_mailbox("[Gmail]/All Mail") == '"[Gmail]/All Mail"'
+    assert client.quote_mailbox('we"ird') == '"we\\"ird"'
+    assert client.quote_mailbox("back\\slash") == '"back\\\\slash"'
+
+
 def test_folder_is_selected_read_only(monkeypatch: pytest.MonkeyPatch) -> None:
     patch_imap(monkeypatch)
     session = client.connect(make_settings())

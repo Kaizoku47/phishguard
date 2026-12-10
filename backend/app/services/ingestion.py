@@ -262,12 +262,20 @@ async def ingest_message(
     session_factory: SessionFactory,
     semaphore: asyncio.Semaphore | None = None,
     source: str = SOURCE_UPLOAD,
+    investigate: bool = True,
 ) -> dict[str, Any]:
     """Run the full authoritative ingestion sequence and build the 201 body.
 
     ``source`` records where the bytes came from. Only ``mailbox`` messages may
     ever have their authentication evidence treated as verified; a browser
     upload is always ``upload``.
+
+    ``investigate=False`` stops after parse: the evidence and its parsed
+    metadata are committed, but no deterministic score, threat-intel lookup or
+    narrative is produced. Mailbox polling uses this so collection costs one
+    fetch per message and the operator starts each investigation deliberately
+    through ``POST /emails/{id}/analyze``. An upload still investigates
+    immediately, because that request already is the operator's decision.
 
     The semaphore is process-local, as specified by the single-worker MVP.
     """
@@ -279,7 +287,7 @@ async def ingest_message(
         )
         result = parse_published_evidence(store, stored.storage_id, settings)
         status = await persist_parse(session_factory, evidence_id, result)
-        if status != STATUS_DELETED:
+        if investigate and status != STATUS_DELETED:
             try:
                 await run_investigation(evidence_id, session_factory, settings)
             except Exception:

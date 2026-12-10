@@ -605,3 +605,130 @@ authentication status). The web UI adds a "Stored investigations" panel that
 lazily requests that list when expanded and loads the selected report. The
 application is single-user and local: there is no per-tenant filter, and the
 local request guard is the access control.
+
+## 18. Dated change record — 2026-12-09: collection separated from detection
+
+**Decision.** Polling a mailbox no longer investigates every message on arrival.
+It stores and parses; scoring, threat-intel lookup and the AI narrative run only
+when the operator asks for them, via a new endpoint.
+
+**Why.** The poller ran `run_investigation()` on every message that arrived. An
+unattended mailbox therefore paid one OTX/RDAP round-trip set (seconds, paced)
+and one LLM narrative call per newsletter, receipt and notification, for messages
+nobody would ever review. Detection is a decision the operator should make about
+a specific message; collecting it silently is not the same act.
+
+**What changed.**
+
+```text
+ingest_message(..., investigate: bool = True)   new keyword, default keeps uploads unchanged
+MailboxPoller                                   passes investigate=False
+POST /api/v1/emails/{id}/analyze  -> 202         runs the investigation, or returns the existing result
+GET  /api/v1/emails?source=upload|mailbox        source filter so the two panels cannot cross-show
+GET  /api/v1/emails  _auth_status               reads parsed headers, not the analysis row
+```
+
+An upload still investigates immediately: submitting the file *is* the
+operator's request. Only the mailbox path defers it.
+
+**Repeatability.** The analyze endpoint returns an existing result unchanged
+rather than scoring again. Re-running would repeat the external intelligence and
+narrative calls (measured at 71s on a re-run) and overwrite a stored narrative
+with an identical one. A second call on an already-analysed message returns in
+about 0.03s.
+
+**Authentication status moved off the analysis row.** `_auth_status` previously
+read `analysis_result.auth_status`. With detection deferred, a freshly collected
+mailbox message has no analysis row, so every un-investigated message would have
+claimed "unverified" even when the receiving provider wrote a valid verdict.
+`_auth_status` now calls `evaluate_trusted_auth` on the parsed headers. The
+verified/unverified meaning is unchanged: verified still requires source
+`mailbox` plus a validated provider (§17); everything else stays unverified so
+the UI never implies a check it did not perform.
+
+**Boundary.** This changes *when* the score exists, not *what* it means. The
+deterministic engine, its weights and the trust boundary in §17 are untouched.
+Scores appear only after investigation; an un-investigated row renders "Not
+investigated", never a fabricated number.
+
+**Side effect.** Mailbox rows ingested before this change keep the scores the old
+pipeline gave them. Clearing `analysis_results` to force a consistent state would
+be destructive and was not done.
+
+**Tests.** Integration tests pin: a collected message has `score: null` *and*
+`auth_status: "verified"`; the report endpoint returns 409 before investigation;
+analyze produces exactly one result and is idempotent.
+
+## 19. Dated change record — 2026-12-09: report caveats derived from signals
+
+**Decision.** The authentication caveat and the domain-age caveat in the web
+report and the PDF now derive from the report's own signals instead of being
+static text.
+
+**Why.** The metadata note always warned that SPF/DKIM/DMARC "outcomes are not
+evaluated by this application", even on a verified Gmail delivery whose signal
+row said `auth_results_verified` or `dmarc_fail`. The PDF had the same defect and
+printed "Authentication outcome: Not verified" directly beneath a signal that
+said `DMARC=fail`. A report that contradicts itself is worse than one that is
+silent: it teaches the reader to distrust every note.
+
+**What changed.** Both renderers check the analysis signals for an evaluated
+member of `auth_results_verified | dmarc_fail | spf_fail | dkim_fail`. When any is
+present the caveat is omitted and the PDF prints "Verified against the receiving
+server's record"; otherwise the caveat is shown and the PDF prints "Not checked".
+The web and PDF wording now match, because they read the same signal set.
+
+**Also fixed: a stale capability claim.** The Sender card and the PDF said "No
+WHOIS, DNS, domain-age or geolocation check is implemented." Domain age IS
+implemented: RDAP registration age drives `newly_registered_domain` (25) and
+`recently_registered_domain` (12) since §16. Both notes now read "Domain
+registration age is checked through RDAP. WHOIS registrant details, DNS records
+and geolocation are not."
+
+**Boundary.** This is presentation only. No signal, weight or score changes. The
+reports now claim exactly what the signals support and nothing more.
+
+## 20. Dated change record — 2026-12-10: signal categories
+
+**Decision.** Each signal carries a human-facing category derived from its id
+via one lookup table, and the Detection Findings card can filter on it.
+
+**Why.** The card could not group findings, and the analyst could not tell an
+authentication problem from a link problem without reading every reason string.
+The footer note had to say category and timestamp were not returned, which was
+itself a data gap rather than a property to preserve.
+
+**What changed.**
+
+```text
+app/services/analysis/signals.py  SIGNAL_CATEGORY (28 ids, one place to review)
+Signal.category                   computed property, SIGNAL_CATEGORY.get(id, "other")
+Signal.as_dict()                  adds "category"
+SignalSchema.category             str | None = None, no migration
+```
+
+Category is a function of the id, not a constructor argument: the id already
+uniquely identifies the rule, and a second argument that must stay in sync with
+it across 28 construction sites is a future bug. An unfiled id falls back to
+`other` instead of raising; an invariant test fails in review when a new
+`SIGNAL_WEIGHTS` id has no category filed.
+
+**No migration.** Signals live in JSONB and the schema has no
+`extra="forbid"`, so a stored row with the five original keys deserializes to
+`category: null`; the endpoint returns 200 and the UI shows those rows under
+"All". Rows re-acquire categories the next time the message is analysed.
+
+**Per-signal timestamps are deliberately rejected.** All signals are computed
+in one evaluation pass, so 28 timestamps would be copies of one instant, and
+storing them would make the JSONB differ on every re-run of identical input,
+breaking the documented reproducibility of the score. The footer note now says
+all findings were recorded at the analysis time shown above; if a rule ever
+gains its own evaluation time, that is a schema change with its own spec.
+
+**Frontend.** `Signal` gains `category?: string | null`. The card renders one
+chip per category present (max 8, `other` last) plus "All"; "All" is the
+default, so the default view is unchanged. The finding id line shows
+`<id> · <category>`.
+
+**Boundary.** Presentation and schema additive only: no weight, score, verdict
+or trust-boundary change.

@@ -336,8 +336,20 @@ class Settings(BaseSettings):
     mailbox_max_per_poll: Annotated[int, Field(ge=1, le=100)] = Field(
         default=10, validation_alias="PHISHGUARD_MAILBOX_MAX_PER_POLL"
     )
+    # A first connection starts at the newest message, so a large mailbox does
+    # not spend hours crawling its own history before reaching today's mail.
+    # Set true to backfill: ingestion then starts at the oldest message, paced by
+    # mailbox_max_per_poll, and digest dedupe keeps it safe to interrupt.
+    mailbox_import_history: bool = Field(
+        default=False, validation_alias="PHISHGUARD_MAILBOX_IMPORT_HISTORY"
+    )
     mailbox_timeout_seconds: Annotated[int, Field(ge=1, le=120)] = Field(
         default=20, validation_alias="PHISHGUARD_MAILBOX_TIMEOUT_SECONDS"
+    )
+    # Where a mailbox connected from the UI stores its credentials. Outside the
+    # repository, 0600. Unset means the default XDG location.
+    mailbox_credentials_path: Path | None = Field(
+        default=None, validation_alias="PHISHGUARD_MAILBOX_CREDENTIALS_PATH"
     )
 
     @property
