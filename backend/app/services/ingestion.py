@@ -36,6 +36,7 @@ from app.core.exceptions import (
 from app.models import AnalysisResult, AuditEvent, EmailAttachment, EmailEvidence, ParsedEmail
 from app.models.audit_event import EVENT_DELETED, EVENT_INTEGRITY_FAILURE, EVENT_UPLOADED
 from app.models.email_evidence import (
+    SOURCE_UPLOAD,
     STATUS_DELETED,
     STATUS_PARSE_FAILED,
     STATUS_PARSED,
@@ -116,6 +117,7 @@ async def create_evidence_record(
     session_factory: SessionFactory,
     stored: StoredObject,
     declared_content_type: str | None,
+    source: str = SOURCE_UPLOAD,
 ) -> tuple[UUID, datetime]:
     """Insert the evidence row and the ``uploaded`` audit event in TX-1."""
     try:
@@ -128,6 +130,7 @@ async def create_evidence_record(
                     original_filename=None,
                     declared_content_type=declared_content_type,
                     status=STATUS_PARSING,
+                    source=source,
                 )
                 session.add(evidence)
                 await session.flush()
@@ -136,7 +139,11 @@ async def create_evidence_record(
                     AuditEvent(
                         event_type=EVENT_UPLOADED,
                         email_evidence_id=evidence.id,
-                        detail={"size_bytes": stored.size_bytes, "sha256": stored.sha256},
+                        detail={
+                            "size_bytes": stored.size_bytes,
+                            "sha256": stored.sha256,
+                            "source": source,
+                        },
                     )
                 )
             return evidence.id, evidence.received_at
@@ -254,8 +261,21 @@ async def ingest_message(
     store: EvidenceStore,
     session_factory: SessionFactory,
     semaphore: asyncio.Semaphore | None = None,
+    source: str = SOURCE_UPLOAD,
+    investigate: bool = True,
 ) -> dict[str, Any]:
     """Run the full authoritative ingestion sequence and build the 201 body.
+
+    ``source`` records where the bytes came from. Only ``mailbox`` messages may
+    ever have their authentication evidence treated as verified; a browser
+    upload is always ``upload``.
+
+    ``investigate=False`` stops after parse: the evidence and its parsed
+    metadata are committed, but no deterministic score, threat-intel lookup or
+    narrative is produced. Mailbox polling uses this so collection costs one
+    fetch per message and the operator starts each investigation deliberately
+    through ``POST /emails/{id}/analyze``. An upload still investigates
+    immediately, because that request already is the operator's decision.
 
     The semaphore is process-local, as specified by the single-worker MVP.
     """
@@ -263,11 +283,11 @@ async def ingest_message(
     async def _run() -> dict[str, Any]:
         stored = await receive_and_publish(chunks, store)
         evidence_id, received_at = await create_evidence_record(
-            session_factory, stored, declared_content_type
+            session_factory, stored, declared_content_type, source
         )
         result = parse_published_evidence(store, stored.storage_id, settings)
         status = await persist_parse(session_factory, evidence_id, result)
-        if status != STATUS_DELETED:
+        if investigate and status != STATUS_DELETED:
             try:
                 await run_investigation(evidence_id, session_factory, settings)
             except Exception:

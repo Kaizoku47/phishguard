@@ -41,6 +41,14 @@ SIGNAL_WEIGHTS: dict[str, int] = {
     "deceptive_domain_keyword": 12,
     "url_shortener": 12,
     "attachment_risky_extension": 18,
+    # Verified authentication failures (mailbox ingestion only). Combined
+    # contribution is capped at AUTH_FAILURE_CAP = 30 in signals.py.
+    "dmarc_fail": 25,
+    "spf_fail": 5,
+    "dkim_fail": 5,
+    # Marker that verified evidence was evaluated. Always zero: a passing
+    # result is neutral, never a bonus.
+    "auth_results_verified": 0,
     # Evidence-backed signals (provider data, not heuristics).
     "url_reputation_hit": 20,
     "newly_registered_domain": 25,

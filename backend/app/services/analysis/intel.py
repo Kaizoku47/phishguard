@@ -21,6 +21,7 @@ import ssl
 import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -94,6 +95,8 @@ _CACHE: OrderedDict[tuple[str, str, str], tuple[float, dict[str, Any]]] = Ordere
 _CACHE_LOCK = threading.Lock()
 _PACING_LOCK = threading.Lock()
 _LAST_REQUEST_MONOTONIC: float | None = None
+_DNS_EXECUTOR: ThreadPoolExecutor | None = None
+_DNS_LOCK = threading.Lock()
 
 
 class IntelligenceUnavailableError(Exception):
@@ -175,10 +178,41 @@ def _is_unsafe_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -
     )
 
 
-def _validate_dns(host: str) -> tuple[int, ipaddress.IPv4Address | ipaddress.IPv6Address]:
-    """Resolve and validate every answer, then pin one deterministic address."""
+def _dns_executor() -> ThreadPoolExecutor:
+    """Shared resolver pool, created once.
+
+    ponytail: two workers bound how many stalled resolver calls can pile up;
+    raise the ceiling if a deployment ever resolves more than two providers at
+    once.
+    """
+    global _DNS_EXECUTOR
+    with _DNS_LOCK:
+        if _DNS_EXECUTOR is None:
+            _DNS_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="intel-dns")
+        return _DNS_EXECUTOR
+
+
+def _validate_dns(
+    host: str, settings: Settings
+) -> tuple[int, ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """Resolve and validate every answer, then pin one deterministic address.
+
+    socket.getaddrinfo() has no standard-library timeout and a running resolver
+    call cannot be cancelled from Python, so a hung nameserver would otherwise
+    hold the request open indefinitely. The call runs on a bounded pool and the
+    caller waits no longer than ``intel_timeout_seconds``; a late answer is
+    discarded, never used.
+    """
+    deadline = time.monotonic() + settings.intel_timeout_seconds
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise IntelligenceUnavailableError("provider_timeout")
+    future = _dns_executor().submit(socket.getaddrinfo, host, OTX_PORT, type=socket.SOCK_STREAM)
     try:
-        answers = socket.getaddrinfo(host, OTX_PORT, type=socket.SOCK_STREAM)
+        answers = future.result(timeout=remaining)
+    except TimeoutError:
+        future.cancel()  # best effort only; cannot stop getaddrinfo
+        raise IntelligenceUnavailableError("provider_timeout") from None
     except OSError:
         raise IntelligenceUnavailableError("dns_resolution_failed") from None
 
@@ -500,7 +534,7 @@ def _pinned_https_get(
 
 
 def _request_json(path: str, api_key: SecretStr | None, settings: Settings) -> dict[str, Any]:
-    pinned = _validate_dns(OTX_HOST)
+    pinned = _validate_dns(OTX_HOST, settings)
     for attempt in range(2):
         _wait_for_pace()
         raw = _pinned_https_get(path, api_key, settings, pinned)
@@ -703,7 +737,7 @@ def _rdap_bootstrap_hosts(settings: Settings) -> dict[str, str]:
         if stored is not None and time.monotonic() - stored[0] < RDAP_BOOTSTRAP_TTL_SECONDS:
             return stored[1]
 
-    pinned = _validate_dns(RDAP_BOOTSTRAP_HOST)
+    pinned = _validate_dns(RDAP_BOOTSTRAP_HOST, settings)
     raw = _pinned_https_get(
         RDAP_BOOTSTRAP_PATH,
         None,
@@ -783,7 +817,7 @@ def lookup_registration(domain: str, settings: Settings) -> dict[str, Any]:
     parts = urlparse(base)
     if parts.scheme != "https" or not parts.hostname:
         raise IntelligenceUnavailableError("invalid_indicator")
-    pinned = _validate_dns(parts.hostname)
+    pinned = _validate_dns(parts.hostname, settings)
     _rdap_pace()
     path = f"{parts.path.rstrip('/')}/domain/{normalized}"
     raw = _pinned_https_get(
