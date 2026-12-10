@@ -27,62 +27,82 @@ type PdfExportState =
   | { status: 'success'; uuid: string; message: string }
   | { status: 'error'; uuid: string; message: string };
 
+// Grouped for the sidebar. Every entry is a card on the page, in this order;
+// the number is the card's index, so a reader can map list to card at a glance.
 const REPORT_SECTIONS = [
   {
     id: 'report-section-overview',
     title: 'Investigation Overview',
-    description: 'Authoritative score, band, scope and evidence identity.',
+    nav: 'Overview',
+    group: 'Result',
     implemented: true,
   },
   {
     id: 'report-section-metadata',
     title: 'Email Metadata & Header Analysis',
-    description: 'Extracted headers and observed inconsistencies.',
+    nav: 'Email metadata',
+    group: 'The message',
     implemented: true,
   },
   {
     id: 'report-section-sender',
     title: 'Sender & Domain Analysis',
-    description: 'Sender-claimed identity and domain signals.',
+    nav: 'Sender & domain',
+    group: 'The message',
     implemented: true,
   },
   {
     id: 'report-section-urls',
     title: 'URL Analysis',
-    description: 'Extracted link evidence and provider results.',
+    nav: 'Links',
+    group: 'The message',
     implemented: true,
   },
   {
     id: 'report-section-attachments',
     title: 'Attachment Analysis',
-    description: 'Attachment metadata and digests.',
+    nav: 'Attachments',
+    group: 'The message',
     implemented: true,
   },
   {
     id: 'report-section-intelligence',
     title: 'Threat Intelligence',
-    description: 'Provider results, no-result states and failures.',
+    nav: 'Threat intel',
+    group: 'Signals',
     implemented: true,
   },
   {
     id: 'report-section-findings',
     title: 'Detection Findings',
-    description: 'Deterministic signals and score contributions.',
+    nav: 'Findings',
+    group: 'Signals',
     implemented: true,
   },
   {
     id: 'report-section-evidence',
     title: 'Evidence & Integrity',
-    description: 'Evidence identity, digest and integrity state.',
+    nav: 'Evidence',
+    group: 'Supporting detail',
     implemented: true,
   },
   {
     id: 'report-section-final',
     title: 'Final Assessment & Analyst Recommendations',
-    description: 'Supported conclusions and analyst guidance.',
+    nav: 'Assessment',
+    group: 'Supporting detail',
     implemented: true,
   },
 ] as const;
+
+// Preserve first-seen order so the nav reads the same way the page does.
+const SECTION_GROUPS = REPORT_SECTIONS.reduce<string[]>((groups, section) => {
+  if (!groups.includes(section.group)) groups.push(section.group);
+  return groups;
+}, []);
+
+const sectionNumber = (id: string) =>
+  String(REPORT_SECTIONS.findIndex((section) => section.id === id) + 1).padStart(2, '0');
 
 function narrativeSummary(bundle: InvestigationBundle): string | null {
   const { narrative_status: status, narrative } = bundle.report;
@@ -122,20 +142,20 @@ export function InvestigationOverview({
           <h3 className="surface-title" id="overview-title">Investigation Overview</h3>
           <p className="surface-sub">Deterministic result with supplementary context</p>
         </div>
-      </div>
-
-      <div className="report-overview__score">
-        <span className="meta-label">Risk score</span>
-        <strong className="risk-score" aria-label={`Risk score ${report.score} out of 100`}>
-          {report.score}
-        </strong>
-        <span className="risk-score-max">/100</span>
-        <span className={`risk-badge risk-badge--${report.risk_band}`}>
-          {report.risk_band} risk band
-        </span>
-        <p className="panel-note">
-          Risk band is an automated score range, not a phishing verdict or malware detection.
-        </p>
+        {/* The verdict is the reason the page exists, so it shares the heading
+            line instead of competing with the facts below it. */}
+        <div className="report-overview__verdict">
+          <span className="meta-label">Risk score</span>
+          <div className="report-overview__scoreline">
+            <strong className="risk-score" aria-label={`Risk score ${report.score} out of 100`}>
+              {report.score}
+            </strong>
+            <span className="risk-score-max">/100</span>
+            <span className={`risk-badge risk-badge--${report.risk_band}`}>
+              {report.risk_band} risk band
+            </span>
+          </div>
+        </div>
       </div>
 
       <dl className="report-overview__grid">
@@ -155,6 +175,10 @@ export function InvestigationOverview({
           <p className="panel-empty">No supplementary summary was provided for this investigation.</p>
         )}
       </div>
+
+      <p className="panel-note report-overview__note">
+        Risk band is an automated score range, not a phishing verdict or malware detection.
+      </p>
     </section>
   );
 }
@@ -180,9 +204,11 @@ export default function FullReportPage({
   const exportSeq = useRef(0);
   const mounted = useRef(true);
 
+  // The heading now lives above the Overview card, so it only exists once the
+  // report has loaded; focus it when it appears, not on mount.
   useEffect(() => {
     titleRef.current?.focus();
-  }, []);
+  }, [reportState.status]);
 
   const uuid =
     reportState.status === 'loaded' || reportState.status === 'error' ? reportState.uuid : '';
@@ -251,18 +277,28 @@ export default function FullReportPage({
   return (
     <div className="report-page">
       <header className="report-page-header">
+        {/* Same brand block as the sidebar, so the report reads as the same
+            product rather than a lookalike. */}
         <div className="report-page-brand">
-          <span className="brand-mark" aria-hidden="true"><ShieldCheck size={20} /></span>
-          <div>
-            <p className="brand-name">PHISHGUARD</p>
-            <span className="brand-sub">Neural Sentinel</span>
-          </div>
+          <span className="brand-mark" aria-hidden="true">
+            <ShieldCheck size={20} />
+          </span>
+          <div className="brand-name">PHISHGUARD</div>
         </div>
         <div className="report-page-heading">
           <h1 className="report-page-title" ref={titleRef} tabIndex={-1}>
             Full Investigation Report
           </h1>
-          <p className="surface-sub">{uuid ? `Evidence ${uuid}` : 'Evidence reference pending'}</p>
+          <p className="report-page-evidence">
+            {uuid ? (
+              <>
+                <span className="report-page-evidence__label">Evidence</span>
+                <code>{uuid}</code>
+              </>
+            ) : (
+              'Evidence reference pending'
+            )}
+          </p>
         </div>
         <div className="report-page-actions">
           <button
@@ -319,20 +355,28 @@ export default function FullReportPage({
         <div className="report-page-body">
           <nav className="report-page-nav" aria-label="Report sections">
             <p className="meta-label">Report sections</p>
-            <ul className="report-page-nav-list">
-              {REPORT_SECTIONS.map((section) => (
-                <li key={section.id}>
-                  <a
-                    className={`report-page-nav-link${activeSection === section.id ? ' is-active' : ''}`}
-                    href={`#${section.id}`}
-                    aria-current={activeSection === section.id ? 'location' : undefined}
-                    onClick={() => setActiveSection(section.id)}
-                  >
-                    {section.title}
-                  </a>
-                </li>
-              ))}
-            </ul>
+            {SECTION_GROUPS.map((group) => (
+              <div className="report-page-nav-group" key={group}>
+                <p className="report-page-nav-label">{group}</p>
+                <ul className="report-page-nav-list">
+                  {REPORT_SECTIONS.filter((section) => section.group === group).map((section) => (
+                    <li key={section.id}>
+                      <a
+                        className={`report-page-nav-link${activeSection === section.id ? ' is-active' : ''}`}
+                        href={`#${section.id}`}
+                        aria-current={activeSection === section.id ? 'location' : undefined}
+                        onClick={() => setActiveSection(section.id)}
+                      >
+                        <span className="report-page-nav-index" aria-hidden="true">
+                          {sectionNumber(section.id)}
+                        </span>
+                        <span className="report-page-nav-text">{section.nav}</span>
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ))}
           </nav>
 
           <div className="report-page-content">

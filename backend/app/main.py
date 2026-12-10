@@ -36,6 +36,12 @@ from app.core.request_guard import local_request_guard
 from app.db.session import create_engine, create_session_factory, dispose_engine
 from app.services.evidence import EvidenceStore
 from app.services.ingestion import run_startup_recovery
+from app.services.mailbox import credentials as mailbox_credentials
+from app.services.mailbox.poller import MailboxPoller
+from app.services.mailbox.settings_bridge import (
+    credentials_path,
+    settings_with_credentials,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -96,10 +102,54 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # removes orphan evidence files.
     await run_startup_recovery(settings, app.state.evidence_store, app.state.session_factory)
 
+    # A mailbox connected from the UI keeps its credentials in a 0600 file
+    # outside the repository. When present it overrides the environment, so a
+    # restart reconnects without the operator editing .env.
+    effective = settings
+    # A test run must never reach a real mailbox through the *default* file:
+    # that credential belongs to the operator, not to the suite. An explicitly
+    # configured path is still honoured, which is what the tests use.
+    stored = None
+    uses_default_file = settings.mailbox_credentials_path is None
+    if not (settings.environment == "test" and uses_default_file):
+        try:
+            stored = mailbox_credentials.load(credentials_path(settings))
+        except mailbox_credentials.CredentialsError:
+            logger.warning("stored mailbox credentials are unreadable; ignoring them")
+            stored = None
+    if stored is not None:
+        effective = settings_with_credentials(settings, stored)
+    app.state.settings = effective
+
+    # Optional mailbox ingestion. It never blocks startup: the first cycle runs
+    # in the background, and a failed connection is retried on the next tick.
+    app.state.mailbox_poller = MailboxPoller(
+        effective,
+        app.state.evidence_store,
+        app.state.session_factory,
+        app.state.upload_semaphore,
+    )
+    app.state.mailbox_poller.start()
+
+    async def apply_mailbox_settings(updated: Settings) -> None:
+        """Swap the live mailbox configuration without restarting the process."""
+        app.state.settings = updated
+        await app.state.mailbox_poller.stop()
+        app.state.mailbox_poller = MailboxPoller(
+            updated,
+            app.state.evidence_store,
+            app.state.session_factory,
+            app.state.upload_semaphore,
+        )
+        app.state.mailbox_poller.start()
+
+    app.state.apply_mailbox_settings = apply_mailbox_settings
+
     logger.info("service starting: %s", settings.service_name)
     try:
         yield
     finally:
+        await app.state.mailbox_poller.stop()
         await dispose_engine(engine)
         logger.info("service stopping: %s", settings.service_name)
 

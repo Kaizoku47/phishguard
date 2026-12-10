@@ -231,6 +231,63 @@ evidence. Never send real confidential mail or personal data to this
 development endpoint. User-selectable providers are a future milestone; NIM is
 the only implemented provider.
 
+## 8b. Mailbox ingestion (IMAP)
+
+Optional, disabled by default. When enabled, PHISHGUARD pulls mail from your own
+mailbox so that the receiving server's SPF/DKIM/DMARC results can be treated as
+evidence. Uploading a `.eml` always works and never uses this feature.
+
+```text
+PHISHGUARD_MAILBOX_ENABLED=true
+PHISHGUARD_MAILBOX_HOST=imap.example.com
+PHISHGUARD_MAILBOX_PORT=993              # IMAPS only; 143 is refused
+PHISHGUARD_MAILBOX_USER=you@example.com
+PHISHGUARD_MAILBOX_AUTH_MODE=password     # or oauth2 (Gmail)
+PHISHGUARD_MAILBOX_PASSWORD=<app password>
+PHISHGUARD_MAILBOX_OAUTH_ACCESS_TOKEN=    # oauth2 mode only
+PHISHGUARD_MAILBOX_FOLDER=INBOX
+PHISHGUARD_MAILBOX_AUTHSERV_IDS=mx.google.com
+PHISHGUARD_MAILBOX_POLL_SECONDS=60
+PHISHGUARD_MAILBOX_MAX_PER_POLL=10
+PHISHGUARD_MAILBOX_TIMEOUT_SECONDS=20
+```
+
+Notes for operators:
+
+- **Gmail does not accept a normal password.** Use `AUTH_MODE=oauth2` with an
+  access token that has the `mail` scope; PHISHGUARD does not perform the OAuth
+  flow and does not refresh tokens.
+- **`AUTHSERV_IDS` must be exact.** Comma-separated DNS names, no wildcards.
+  Gmail writes `mx.google.com`.
+- **A configured id is not enough.** Only providers validated in
+  `app/services/mailbox/trusted.py` can produce scored evidence. Anything else
+  stays "Authentication could not be checked", by design.
+- Polling is one cycle at a time. The cursor advances per message, so a restart
+  or a transient failure never skips a message, and a digest check prevents a
+  duplicate when the folder is re-scanned.
+- **A first connection starts at the newest message**, not at the oldest. On a
+  large mailbox, walking history first means hours of old mail before today's;
+  set `PHISHGUARD_MAILBOX_IMPORT_HISTORY=true` to backfill instead. Backfill is
+  paced by `PHISHGUARD_MAILBOX_MAX_PER_POLL` and safe to interrupt.
+- Folder names are sent as IMAP quoted strings, so `[Gmail]/All Mail` and other
+  names containing spaces or brackets work.
+- The manual, end-to-end checklist lives in
+  [MAILBOX-CHECKLIST.md](MAILBOX-CHECKLIST.md).
+
+### Connecting from the web UI
+
+An operator does not have to edit `.env`. Open the workspace, expand
+"Connect a mailbox" and enter the mail server, address and app password. The
+backend proves the login with one IMAPS connection, then stores it in
+`$XDG_CONFIG_HOME/phishguard/mailbox.json` (override with
+`PHISHGUARD_MAILBOX_CREDENTIALS_PATH`), mode `0600`, outside the repository, and
+starts polling without a restart. `Disconnect` deletes that file and stops the
+poller.
+
+The file holds the password in clear text, the same trust level as `.env`; it is
+not a vault. Values in `.env` still apply when no stored file exists, and a
+stored file overrides them at startup.
+
 ## 9. Third-party skills and licensing
 
 `.opencode/` contains a working OpenCode and ECC configuration, including skill
@@ -338,6 +395,11 @@ proves it refuses.
 | CI fails on a SHA-pin check | A workflow uses `@v4` style tags | Pin the full commit SHA and keep the version in a comment |
 | CI fails on a hygiene check | An evidence file or `.env` was staged | Remove it, confirm `.gitignore` covers the path, and rotate any credential it contained |
 | Secret scan flags a test fixture | A fixture looks like a real credential | Use an obviously synthetic value; never add a real one, even revoked |
+| `mailbox poll failed: authentication_failed` | Wrong password, or Gmail used with a password | Use an app password, or `AUTH_MODE=oauth2` with an access token |
+| `mailbox poll failed: tls_failed` | Certificate or hostname mismatch | Check `MAILBOX_HOST`; never disable verification, there is no such switch |
+| `mailbox poll failed: plaintext_refused` | Port 143 configured | Use IMAPS on 993 |
+| Mail arrives but authentication stays unverified | authserv-id not configured, or provider not validated in code | Set `MAILBOX_AUTHSERV_IDS` exactly; only `mx.google.com` is validated today |
+| Messages never ingested, cursor stuck at 0 | Folder not selected or empty, or search failing | Check `MAILBOX_FOLDER` spelling (case-sensitive on many servers) and the log reason code |
 
 ---
 

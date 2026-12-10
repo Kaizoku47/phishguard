@@ -19,10 +19,12 @@ from app.models import (
     Base,
     EmailAttachment,
     EmailEvidence,
+    MailboxCursor,
     ParsedEmail,
 )
 
 EXPECTED_TABLES = {
+    "mailbox_cursor",
     "analysis_results",
     "audit_events",
     "email_attachments",
@@ -35,6 +37,7 @@ EXPECTED_MODELS = {
     "audit_events": AuditEvent,
     "email_attachments": EmailAttachment,
     "email_evidence": EmailEvidence,
+    "mailbox_cursor": MailboxCursor,
     "parsed_emails": ParsedEmail,
 }
 
@@ -90,6 +93,7 @@ def test_email_evidence_columns() -> None:
         "limit_exceeded",
         "failure_reason",
         "deleted_at",
+        "source",
     }
     assert columns["sha256"].nullable is False
     assert columns["size_bytes"].nullable is False
@@ -279,7 +283,11 @@ def test_unique_constraints() -> None:
 
 def test_check_constraints_exist_with_the_approved_names() -> None:
     expected = {
-        EmailEvidence: {"ck_email_evidence_status", "ck_email_evidence_deleted_state"},
+        EmailEvidence: {
+            "ck_email_evidence_status",
+            "ck_email_evidence_deleted_state",
+            "ck_email_evidence_source",
+        },
         EmailAttachment: {
             "ck_email_attachments_digest_state",
             "ck_email_attachments_category",
@@ -341,6 +349,7 @@ def test_indexes_exist_with_the_approved_names() -> None:
             "ix_email_evidence_received_at",
             "ix_email_evidence_status",
             "ix_email_evidence_deleted_at",
+            "ix_email_evidence_source",
         },
         ParsedEmail: {"ix_parsed_emails_created_at"},
         EmailAttachment: {
@@ -352,6 +361,7 @@ def test_indexes_exist_with_the_approved_names() -> None:
             "ix_audit_events_email_evidence_id",
         },
         AnalysisResult: {"ix_analysis_results_email_evidence_id"},
+        MailboxCursor: {"ix_mailbox_cursor_folder"},
     }
     for model, names in expected.items():
         actual = {index.name for index in _table(model).indexes}

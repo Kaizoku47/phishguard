@@ -36,6 +36,7 @@ BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
 EXPECTED_TABLES = {
     "email_evidence",
+    "mailbox_cursor",
     "parsed_emails",
     "email_attachments",
     "audit_events",
@@ -114,7 +115,7 @@ async def test_alembic_metadata_sees_every_model() -> None:
 
 
 async def test_the_database_is_at_head() -> None:
-    assert await _current_revision() == "0002_email_ingestion"
+    assert await _current_revision() == "0003_mailbox_ingestion"
 
 
 async def test_the_migration_creates_the_five_tables_and_downgrades_back() -> None:
@@ -139,7 +140,7 @@ async def test_the_migration_creates_the_five_tables_and_downgrades_back() -> No
     present = await _table_names()
     for table in EXPECTED_TABLES:
         assert table in present, table
-    assert await _current_revision() == "0002_email_ingestion"
+    assert await _current_revision() == "0003_mailbox_ingestion"
 
 
 async def test_the_downgrade_removes_the_tables_in_dependency_order() -> None:
