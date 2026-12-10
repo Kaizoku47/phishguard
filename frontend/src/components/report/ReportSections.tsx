@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { useState } from 'react';
 import type { InvestigationBundle, Signal } from '../../api/types';
 import { formatBytes, formatTimestamp } from '../../utils/format';
 import {
@@ -387,9 +388,20 @@ export function ThreatIntelligenceSection({ bundle }: { bundle: InvestigationBun
   );
 }
 
+const CATEGORY_ORDER = ["sender", "authentication", "url", "attachment", "content", "domain", "benign", "other"] as const;
+
 export function DetectionFindingsSection({ bundle }: { bundle: InvestigationBundle }) {
   const { report } = bundle;
   const signals: Signal[] = Array.isArray(report.signals) ? report.signals : [];
+  const [active, setActive] = useState<string>("all");
+
+  // One chip per category actually present, "other" last, plus "All". Old
+  // payloads carry no category; those rows render under "All" and land in no
+  // chip, so the default view is unchanged.
+  const categories = CATEGORY_ORDER.filter((category) =>
+    signals.some((signal) => signal.category === category),
+  );
+  const visible = active === "all" ? signals : signals.filter((signal) => signal.category === active);
 
   return (
     <SectionShell
@@ -401,55 +413,85 @@ export function DetectionFindingsSection({ bundle }: { bundle: InvestigationBund
       {signals.length === 0 ? (
         <EmptyLine>No deterministic signals were returned. The score is still authoritative for the stored evidence.</EmptyLine>
       ) : (
-        <div className="table-scroll">
-          {/* Fixed column widths: left to the engine, the explanation took two
-              thirds of the row and squeezed the finding name into one narrow
-              column where the id and its label collided. */}
-          <table className="data-table data-table--findings">
-            <colgroup>
-              <col className="col-finding" />
-              <col className="col-severity" />
-              <col className="col-status" />
-              <col className="col-points" />
-              <col />
-            </colgroup>
-            <thead>
-              <tr>
-                <th scope="col">Finding</th>
-                <th scope="col">Severity</th>
-                <th scope="col">Status</th>
-                <th scope="col" className="is-numeric">Points</th>
-                <th scope="col">Explanation</th>
-              </tr>
-            </thead>
-            <tbody>
-              {signals.map((signal, index) => (
-                <tr key={`${signal.id}-${index}`}>
-                  <td>
-                    <span className="finding-name">{signalTitle(signal.id)}</span>
-                    <code className="finding-id">{signal.id}</code>
-                  </td>
-                  <td>
-                    <span className={`severity-badge severity-badge--${signal.severity}`}>
-                      {display(signal.severity)}
-                    </span>
-                  </td>
-                  <td>
-                    <span className={signal.evaluated ? 'finding-status is-counted' : 'finding-status is-skipped'}>
-                      {signal.evaluated ? 'Counted in the score' : NOT_CHECKED}
-                    </span>
-                  </td>
-                  <td className="is-numeric">
-                    {signal.evaluated ? `${signal.contribution} points` : '0 points — not counted'}
-                  </td>
-                  <td className="finding-reason">{display(signal.reason)}</td>
-                </tr>
+        <>
+          {(categories.length > 1 || active !== "all") && (
+            <div className="filter-chips" role="group" aria-label="Filter findings by category">
+              <button
+                type="button"
+                className={`filter-chip${active === "all" ? " is-active" : ""}`}
+                aria-pressed={active === "all"}
+                onClick={() => setActive("all")}
+              >
+                All
+              </button>
+              {categories.map((category) => (
+                <button
+                  key={category}
+                  type="button"
+                  className={`filter-chip${active === category ? " is-active" : ""}`}
+                  aria-pressed={active === category}
+                  onClick={() => setActive(category)}
+                >
+                  {display(category)}
+                </button>
               ))}
-            </tbody>
-          </table>
-        </div>
+            </div>
+          )}
+          <div className="table-scroll">
+            {/* Fixed column widths: left to the engine, the explanation took two
+                thirds of the row and squeezed the finding name into one narrow
+                column where the id and its label collided. */}
+            <table className="data-table data-table--findings">
+              <colgroup>
+                <col className="col-finding" />
+                <col className="col-severity" />
+                <col className="col-status" />
+                <col className="col-points" />
+                <col />
+              </colgroup>
+              <thead>
+                <tr>
+                  <th scope="col">Finding</th>
+                  <th scope="col">Severity</th>
+                  <th scope="col">Status</th>
+                  <th scope="col" className="is-numeric">Points</th>
+                  <th scope="col">Explanation</th>
+                </tr>
+              </thead>
+              <tbody>
+                {visible.map((signal, index) => (
+                  <tr key={`${signal.id}-${index}`}>
+                    <td>
+                      <span className="finding-name">{signalTitle(signal.id)}</span>
+                      <code className="finding-id">
+                        {signal.id}
+                        {signal.category ? ` · ${signal.category}` : ""}
+                      </code>
+                    </td>
+                    <td>
+                      <span className={`severity-badge severity-badge--${signal.severity}`}>
+                        {display(signal.severity)}
+                      </span>
+                    </td>
+                    <td>
+                      <span className={signal.evaluated ? 'finding-status is-counted' : 'finding-status is-skipped'}>
+                        {signal.evaluated ? 'Counted in the score' : NOT_CHECKED}
+                      </span>
+                    </td>
+                    <td className="is-numeric">
+                      {signal.evaluated ? `${signal.contribution} points` : '0 points — not counted'}
+                    </td>
+                    <td className="finding-reason">{display(signal.reason)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
       )}
-      <p className="panel-note">Category, source rule identifier and timestamp are not returned per signal by the report endpoint.</p>
+      <p className="panel-note">
+        All findings were recorded at the analysis time shown above. Category and rule identifier come from the deterministic engine; severity and point values are exactly what the backend recorded.
+      </p>
     </SectionShell>
   );
 }

@@ -1,6 +1,6 @@
 # Spec: Signal categories for the Detection Findings card
 
-Status: proposal, not built.
+Status: implemented 2026-12-10 (see architecture record §20 and roadmap R-39).
 Author: session of 2026-12-09.
 Scope: backend `app/services/analysis/signals.py`, `app/api/v1/analysis.py`,
 frontend `src/api/types.ts`, `src/components/report/ReportSections.tsx`, and the

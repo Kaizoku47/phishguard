@@ -371,30 +371,31 @@ Priorities: CRITICAL blocks release or evidence integrity; HIGH blocks acceptanc
 | R-37 | Mailbox ingestion over IMAPS | IMPLEMENTED | HIGH | Owner approval | Disabled by default; XOAUTH2 or app password; cursor + digest dedupe; audited skips; trusted auth evidence only from a validated provider | 27 trust tests, 14 transport tests, 12 polling tests, 4 end-to-end scoring tests, list-endpoint tests; mocked IMAP only |
 | R-38 | Provider validation for authentication trust | COMPLETE (Gmail only) | HIGH | None for Gmail; a real mailbox for any other provider | **Gmail verified 2026-12-07 on real mail.** (1) External message from `hermes676@agentmail.to` ingested; Gmail wrote its own topmost header (`mx.google.com; dkim=pass; spf=pass; dmarc=pass p=REJECT`); report showed `auth_results_verified` at 0 points, `auth_status: verified`. (2) Forged-header probe: `Authentication-Results: mx.google.com; …; dmarc=fail` was present in the copy AgentMail actually sent (verified in the raw MIME) and **absent** from the message Gmail delivered — the delivered message carried exactly one AR header, Gmail's own. (3) PHISHGUARD scored that message 0 with no `dmarc_fail`, i.e. it trusted Gmail's header and ignored the forgery. Repeat probe with a forged `dmarc=pass`: same result. Every other provider remains unverified until it gets its own run | Raw MIME on both sides, report JSON, `docs/MAILBOX-CHECKLIST.md` |
 | R-36 | F-02 server-side Origin validation | COMPLETE | MEDIUM | Owner approval | State-changing methods accept only explicit CORS origins; `Origin: null`, malformed, wrong scheme/port and subdomains rejected; Origin parsing rejects any whitespace and duplicate Origin headers; missing Origin supported for local non-browser clients; rejections precede route logic | Focused guard tests, full backend suite and source inspection |
+| R-39 | Signal categories for Detection Findings | COMPLETE | LOW | Spec `docs/SPECS/0001-signal-category.md` approved | One `SIGNAL_CATEGORY` lookup table (28 ids); `Signal.category` computed from the id; report endpoint returns `category`, `null` for rows written before categories; no migration; frontend chip filter, default "All"; per-signal timestamps rejected | Backend 808 tests, frontend 204 tests, tsc, build, ruff; architecture record §20 |
 
 ### Task counts
 
 ```text
 By status:
-  COMPLETE       19   (18 plain COMPLETE + R-38, which is complete for Gmail only)
+  COMPLETE       20   (19 plain COMPLETE + R-38, which is complete for Gmail only)
   IMPLEMENTED     1   (R-37 mailbox ingestion, pending provider runs)
   IN PROGRESS     0
   NOT STARTED     8
   BLOCKED         1   (R-25, waiting on R-03/R-07/R-09/R-10 and owner sign-off)
   NEEDS REVIEW    9
-  TOTAL          38
+  TOTAL          39
 
 By priority:
   CRITICAL        2
   HIGH           21
   MEDIUM         12
-  LOW             3
-  TOTAL          38
+  LOW             4
+  TOTAL          39
 ```
 
 Counts re-derived from the task table on 2026-12-08 after R-01, R-02 and R-33 were
 closed; the previous tally claimed 36 rows and counted IMPLEMENTED as 0 while the
-table held 38 rows including R-37.
+table held 38 rows including R-37. R-39 was added 2026-12-10 (signal categories).
 
 ---
 

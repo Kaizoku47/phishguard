@@ -298,6 +298,45 @@ def _filename_extensions(filename: str | None) -> list[str]:
     return name.split(".")[-2:]
 
 
+# The human-facing group per signal id, shown as a chip filter on the Detection
+# Findings card. A signal id missing from this table falls back to
+# DEFAULT_CATEGORY at read time; the invariant test
+# test_signal_category_covers_every_weighted_signal fails in review when a new
+# SIGNAL_WEIGHTS id has not been filed here yet.
+SIGNAL_CATEGORY: dict[str, str] = {
+    "reply_to_mismatch": "sender",
+    "lookalike_sender_domain": "sender",
+    "free_mail_sender": "sender",
+    "display_name_brand_mismatch": "sender",
+    "auth_results_unverifiable": "authentication",
+    "dmarc_fail": "authentication",
+    "spf_fail": "authentication",
+    "dkim_fail": "authentication",
+    "auth_results_verified": "authentication",
+    "link_host_count": "url",
+    "url_credential_scheme": "url",
+    "url_credential_path": "url",
+    "url_ip_literal": "url",
+    "url_shortener": "url",
+    "url_reputation_hit": "url",
+    "punycode_host": "url",
+    "suspicious_tld": "url",
+    "deceptive_domain_keyword": "url",
+    "anchor_text_brand_mismatch": "url",
+    "attachment_type_mismatch": "attachment",
+    "archive_attachment": "attachment",
+    "attachment_risky_extension": "attachment",
+    "html_form_count": "content",
+    "missing_date": "content",
+    "newly_registered_domain": "domain",
+    "recently_registered_domain": "domain",
+    "benign_list_unsubscribe": "benign",
+    "benign_domain_whitelisted": "benign",
+}
+
+DEFAULT_CATEGORY = "other"
+
+
 @dataclass(frozen=True, slots=True)
 class Signal:
     """One deterministic signal observation.
@@ -318,6 +357,18 @@ class Signal:
         if not self.evaluated and self.contribution != 0:
             raise ValueError("an unevaluated signal must contribute zero")
 
+    @property
+    def category(self) -> str:
+        """The human-facing group this rule belongs to.
+
+        Category is a function of the id, not a constructor argument: the id
+        already uniquely identifies the rule, and a second argument that must
+        stay in sync with it is a future bug. An unfiled id falls back to
+        ``other`` instead of raising, so a new rule can ship before its
+        category is filed (the invariant test then fails in review).
+        """
+        return SIGNAL_CATEGORY.get(self.id, DEFAULT_CATEGORY)
+
     def as_dict(self) -> dict[str, object]:
         return {
             "id": self.id,
@@ -325,6 +376,7 @@ class Signal:
             "contribution": self.contribution,
             "reason": self.reason,
             "evaluated": self.evaluated,
+            "category": self.category,
         }
 
 

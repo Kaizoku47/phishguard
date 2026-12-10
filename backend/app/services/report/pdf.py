@@ -672,8 +672,9 @@ def render_report_pdf(snapshot: ReportExportSnapshot) -> bytes:
     )
     story.append(
         _p(
-            "Category, source rule identifier and per-signal timestamp are not "
-            "returned by the report endpoint.",
+            "All findings were recorded at the analysis time shown above. Category "
+            "and rule identifier come from the deterministic engine; severity and "
+            "point values are exactly what the backend recorded.",
             NOTE,
         )
     )
