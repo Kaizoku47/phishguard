@@ -171,6 +171,20 @@ Anyone who can read the container's environment or the process memory can read
 the secret. The mitigation is least-privilege keys with tight quotas, so a leaked
 key is a bounded problem.
 
+### 6.1 Mailbox credentials
+
+Mailbox ingestion adds two more credentials: an IMAP password (or app password)
+and, in `oauth2` mode, an access token. Both are `SecretStr`, are refused if they
+still equal a template placeholder, are rejected if they contain a line break,
+and are never returned by the API, written to an audit detail or included in an
+exception message. `client.py` deliberately swallows IMAP server reply text on a
+failed login, because providers echo the credential back in it.
+
+Revocation is a provider action, not a code change: delete the app password, or
+revoke the OAuth grant, then set `PHISHGUARD_MAILBOX_ENABLED=false` and restart.
+No token refresh is implemented, so an expired OAuth token simply stops polling
+with `authentication_failed` until a new one is supplied.
+
 ## 7. Logging and error handling
 
 Log **identifiers and outcomes**, not evidence.
@@ -321,6 +335,31 @@ the first time.
   verdict on its own; the scoring model shows the contribution.
 - Caching is keyed by target and provider, with a TTL, to respect free-tier
   quotas and to keep reports reproducible.
+
+### 13.1 Authentication results from a mailbox
+
+An `Authentication-Results` header is only evidence when PHISHGUARD pulled the
+message itself from the configured IMAPS mailbox. An uploaded `.eml` is
+attacker-supplied, so its header is never read for scoring and the report says
+"Authentication could not be checked".
+
+Even for mailbox mail the trust is narrow and stated, not assumed:
+
+- only the **topmost** header is read; a lower one is never a fallback;
+- its authserv-id must exactly match a configured value - no wildcards, no
+  suffix match;
+- the provider must also be listed in code as one that protects this boundary
+  (`VALIDATED_TRUST_BOUNDARY_PROVIDERS`, currently `mx.google.com` only);
+- header position alone proves nothing, because a sender-supplied header could
+  in principle sit above the real one if the provider did not strip it;
+- contradictory or unrecognised results are dropped, never guessed at;
+- a **pass** is neutral and scores nothing. Only explicit `fail` results score,
+  capped at 30 combined because the three are correlated.
+
+Forwarded mail can carry the forwarder's results: a pass describes the last hop
+into your mailbox, not the original sender. Nothing about IMAP TLS proves the
+authenticity of an individual header, so an unvalidated provider stays
+unverified by design rather than by configuration error.
 
 ## 14. Vulnerability reporting
 

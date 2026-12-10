@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import re
+import threading
 import time
 import tomllib
 from datetime import UTC, datetime, timedelta
@@ -258,6 +259,36 @@ def test_dns_failure_is_safe(monkeypatch: pytest.MonkeyPatch) -> None:
 
     with pytest.raises(IntelligenceUnavailableError, match="dns_resolution_failed"):
         lookup_domain("example.com", settings)
+
+
+def test_a_hung_resolver_is_bounded_by_the_intel_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A nameserver that never answers must not hold the request open.
+
+    ``getaddrinfo`` cannot be cancelled, so the call is left to finish on the
+    resolver pool; the caller must give up at the intel timeout instead.
+    """
+    blocker = threading.Event()
+
+    def hang(*args: Any, **kwargs: Any) -> None:
+        blocker.wait(10.0)
+        return []
+
+    monkeypatch.setattr(intel.socket, "getaddrinfo", hang)
+    settings = make_settings(
+        PHISHGUARD_OTX_API_KEY="test-otx-key", PHISHGUARD_INTEL_TIMEOUT_SECONDS=1
+    )
+
+    started = time.monotonic()
+    try:
+        with pytest.raises(IntelligenceUnavailableError, match="provider_timeout"):
+            lookup_domain("example.com", settings)
+        elapsed = time.monotonic() - started
+    finally:
+        blocker.set()
+
+    assert elapsed < 5.0, f"resolver wait was not bounded: {elapsed:.1f}s"
 
 
 def test_redirect_is_refused_without_second_request(

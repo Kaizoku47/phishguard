@@ -51,20 +51,26 @@ def test_report_schema_exposes_no_storage_details() -> None:
     assert fields.isdisjoint({"body", "raw_body", "storage_id", "path", "evidence_root"})
 
 
-def test_exactly_five_domain_tables_in_metadata() -> None:
+def test_exactly_six_domain_tables_in_metadata() -> None:
+    """The table set is a deliberate, reviewed list.
+
+    ``mailbox_cursor`` was added by the mailbox-ingestion change (migration 0003);
+    it holds no message content, only how far one folder has been read.
+    """
     assert set(Base.metadata.tables) == {
         "email_evidence",
         "parsed_emails",
         "email_attachments",
         "audit_events",
         "analysis_results",
+        "mailbox_cursor",
     }
 
 
 def test_no_new_migration_was_added() -> None:
     versions = Path(__file__).parents[1] / "alembic" / "versions"
     names = sorted(path.name for path in versions.glob("*.py") if not path.name.startswith("__"))
-    assert names == ["0001_baseline.py", "0002_email_ingestion.py"]
+    assert names == ["0001_baseline.py", "0002_email_ingestion.py", "0003_mailbox_ingestion.py"]
 
 
 def test_seven_tool_allowlist_is_unchanged() -> None:
