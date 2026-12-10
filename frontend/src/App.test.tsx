@@ -1,6 +1,8 @@
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App, { API_BASE, MAX_UPLOAD_BYTES } from './App';
+
+const UUID = '5f5f3b1a-9f2c-4b7e-8c10-2a6d4e0b71c3';
 
 class MockXHR {
   static instances: MockXHR[] = [];
@@ -35,9 +37,33 @@ function makeEml(name = 'sample.eml', size?: number): File {
   return file;
 }
 
-function setUuid(container: HTMLElement, value: string): void {
-  const input = container.querySelector('#manual-uuid') as HTMLInputElement;
-  fireEvent.change(input, { target: { value } });
+// Reports are opened from the mailbox inbox now that the manual UUID lookup is
+// gone. A minimal list response plus `openStoredReport` is the equivalent step.
+function storedList(id: string) {
+  return {
+    items: [
+      {
+        id,
+        subject: 'Stored message',
+        from_address: 'sender@example.test',
+        from_display_name: 'Sender',
+        received_at: '2026-11-16T10:25:00Z',
+        status: 'analysed',
+        source: 'mailbox',
+        score: 10,
+        risk_band: 'low',
+        auth_status: 'verified',
+      },
+    ],
+    total: 1,
+    limit: 25,
+    offset: 0,
+  };
+}
+
+async function openStoredReport(): Promise<void> {
+  const row = await screen.findByRole('button', { name: /Stored message/ });
+  fireEvent.click(row);
 }
 
 function selectFile(container: HTMLElement, file: File): void {
@@ -54,6 +80,8 @@ function startButton(): HTMLButtonElement {
 }
 
 beforeEach(() => {
+  // The upload flow is a page of its own now; the landing page is the default.
+  window.location.hash = '#/upload';
   localStorage.clear();
   sessionStorage.clear();
   MockXHR.instances = [];
@@ -184,7 +212,11 @@ describe('PHISHGUARD Pass 1.1.1 frontend corrections', () => {
     expect(screen.getByText(/Network error/)).toBeTruthy();
   });
 
-  it('shows the UUID from a successful response', () => {
+  it('requests the report automatically after a successful upload', () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL) =>
+      ({ ok: true, status: 200, json: async () => ({}) }) as Response,
+    );
+    vi.stubGlobal('fetch', fetchMock);
     const { container } = renderApp();
     selectFile(container, makeEml());
     fireEvent.click(startButton());
@@ -196,8 +228,14 @@ describe('PHISHGUARD Pass 1.1.1 frontend corrections', () => {
       xhr.onload?.();
     });
 
-    expect(screen.getByText('5f5f3b1a-9f2c-4b7e-8c10-2a6d4e0b71c3')).toBeTruthy();
-    expect(screen.getByRole('button', { name: /Copy/i })).toBeTruthy();
+    // The Evidence reference panel that used to print the UUID is gone, so the
+    // observable contract is that the report is fetched for that id.
+    expect(screen.getByText(/Upload accepted/)).toBeTruthy();
+    expect(
+      fetchMock.mock.calls.some((call) =>
+        String(call[0]).includes('/emails/5f5f3b1a-9f2c-4b7e-8c10-2a6d4e0b71c3/report'),
+      ),
+    ).toBe(true);
   });
 
   it('resets state and aborts an in-flight request', () => {
@@ -214,36 +252,46 @@ describe('PHISHGUARD Pass 1.1.1 frontend corrections', () => {
     expect(screen.queryByText('sample.eml')).toBeNull();
   });
 
-  it('validates a manual UUID without fetching report data', () => {
-    renderApp();
-    const input = screen.getByLabelText('Manual investigation UUID') as HTMLInputElement;
-    const validate = screen.getByRole('button', { name: 'Validate reference' });
 
-    fireEvent.change(input, { target: { value: 'not-a-uuid' } });
-    fireEvent.click(validate);
-    expect(screen.getByText(/Enter a valid UUID/)).toBeTruthy();
-
-    fireEvent.change(input, { target: { value: '5f5f3b1a-9f2c-4b7e-8c10-2a6d4e0b71c3' } });
-    fireEvent.click(validate);
-    expect(screen.getByText(/Format valid/)).toBeTruthy();
-    expect(MockXHR.instances.length).toBe(0);
-    expect(localStorage.length).toBe(0);
-  });
-
-  it('loads a report without a bearer token', () => {
-    const fetchMock = vi.fn(
-      async (_input: RequestInfo | URL, _init?: RequestInit) => {
-        throw new Error('unexpected fetch');
-      },
-    );
+  it('loads a stored report from the inbox without a bearer token', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/v1/emails?')) {
+        return { ok: true, status: 200, json: async () => storedList(UUID) } as Response;
+      }
+      if (url.endsWith('/analyze')) {
+        return { ok: true, status: 202, json: async () => ({ id: UUID }) } as Response;
+      }
+      if (url.endsWith('/report')) {
+        return { ok: true, status: 200, json: async () => ({
+          email_id: UUID,
+          score: 0,
+          risk_band: 'low',
+          signals: [],
+          missing_evidence: [],
+          intelligence: { domains: {}, hashes: {}, missing: [] },
+          narrative: null,
+          narrative_status: 'disabled',
+          narrative_reason: null,
+          engine_version: '1.0.0',
+          created_at: '2026-11-16T10:25:00Z',
+        }) } as Response;
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+    window.location.hash = '#/mailbox';
     vi.stubGlobal('fetch', fetchMock);
-    const { container } = renderApp();
+    renderApp();
 
-    setUuid(container, '5f5f3b1a-9f2c-4b7e-8c10-2a6d4e0b71c3');
-    fireEvent.click(screen.getByRole('button', { name: 'Load report' }));
+    await openStoredReport();
 
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    const init = fetchMock.mock.calls[0][1] as RequestInit;
+    // The report read follows the analyze POST, so it settles a tick later.
+    const reportCall = await waitFor(() => {
+      const call = fetchMock.mock.calls.find((c) => String(c[0]).endsWith('/report'));
+      expect(call).toBeTruthy();
+      return call;
+    });
+    const init = ((reportCall as unknown[] | undefined)?.[1] ?? {}) as RequestInit;
     expect(init.headers).toEqual({ Accept: 'application/json' });
     expect(localStorage.length).toBe(0);
     expect(sessionStorage.length).toBe(0);
@@ -577,7 +625,6 @@ describe('PHISHGUARD Pass 1.1.1 frontend corrections', () => {
 
 
   it('opens the full report page and returns to the workspace', async () => {
-    const UUID = '5f5f3b1a-9f2c-4b7e-8c10-2a6d4e0b71c3';
     const body = {
       email_id: UUID,
       score: 0,
@@ -593,26 +640,28 @@ describe('PHISHGUARD Pass 1.1.1 frontend corrections', () => {
     };
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      const json = url.endsWith('/report')
-        ? body
-        : url.endsWith('/attachments')
-          ? { items: [] }
-          : { subject: 'Project meeting', from_address: 'analyst@example.test', links: [] };
+      let json: unknown;
+      if (url.includes('/api/v1/emails?')) json = storedList(UUID);
+      else if (url.endsWith('/report')) json = body;
+      else if (url.endsWith('/attachments')) json = { items: [] };
+      else json = { subject: 'Project meeting', from_address: 'analyst@example.test', links: [] };
       return { ok: true, status: 200, json: async () => json } as Response;
     }));
-    const { container } = renderApp();
-    setUuid(container, UUID);
-    fireEvent.click(screen.getByRole('button', { name: 'Load report' }));
+    window.location.hash = '#/mailbox';
+    renderApp();
+    await openStoredReport();
 
     const view = await screen.findByRole('button', { name: 'View Full Report' });
     fireEvent.click(view);
 
     expect(screen.getByRole('heading', { name: 'Full Investigation Report' })).toBeTruthy();
     expect(screen.getByLabelText('Risk score 0 out of 100')).toBeTruthy();
-    expect(screen.queryByRole('heading', { name: 'Investigation command' })).toBeNull();
+    // The full-report overlay hides the whole workspace shell, so the sidebar's
+    // primary navigation goes with it.
+    expect(screen.queryByRole('button', { name: /Overview/ })).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: /Back to workspace/ }));
-    expect(screen.getByRole('heading', { name: 'Investigation command' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Overview/ })).toBeTruthy();
   });
 
 });

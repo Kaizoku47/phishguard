@@ -43,6 +43,12 @@
   --grid-line: rgba(66, 232, 224, 0.045);
   --focus: var(--cyan);
 
+  /* Scrollbars. A floating pill rather than a slot: low contrast at rest, so it
+     never competes with body text, and it clarifies on hover. */
+  --scrollbar-size: 10px;
+  --scrollbar-thumb: rgba(130, 149, 173, 0.28);
+  --scrollbar-thumb-hover: rgba(130, 149, 173, 0.55);
+
   /* Typography */
   --font-display: 'Space Grotesk', 'Sora', ui-sans-serif, system-ui, sans-serif;
   --font-body: 'IBM Plex Sans', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
@@ -97,6 +103,9 @@
   --motion-base: 200ms;
   --motion-slow: 320ms;
   --motion-panel: 520ms;
+  /* Sidebar collapse/expand is a layout reflow, not a pop-in: it reads as
+     jittery below ~600ms, so it gets its own slower token. */
+  --motion-collapse: 700ms;
   --motion-orbit-left: 26s;
   --motion-orbit-right: 34s;
   --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
@@ -104,7 +113,13 @@
 
   /* Layout */
   --sidebar-width: 268px;
+  /* Icon-only rail the sidebar collapses to. Wide enough for a 40px target
+     plus the 4px padding each side. */
+  --sidebar-rail: 68px;
   --header-height: 76px;
   --content-max: 1240px;
+  /* Wider cap used while the sidebar is collapsed. The freed column is given
+     back to the content instead of becoming empty gutter. */
+  --content-max-wide: 1600px;
   --focus-ring: 2px;
 }

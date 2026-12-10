@@ -210,6 +210,65 @@ REASON_EXPLANATIONS: dict[str, ReasonExplanation] = {
         ),
         retryable=True,
     ),
+    # -- trusted authentication evidence (mailbox ingestion) ----------------
+    "auth_not_mailbox": ReasonExplanation(
+        label="Uploaded message — not verifiable",
+        detail=(
+            "This message was uploaded as a file, so any authentication result inside it "
+            "was written by whoever produced the file. It is not trusted and does not "
+            "affect the score."
+        ),
+    ),
+    "auth_no_trusted_id": ReasonExplanation(
+        label="No trusted mail server configured",
+        detail=(
+            "Mailbox ingestion is on, but no trusted receiving server is configured, so no "
+            "authentication result can be verified. The score is unaffected."
+        ),
+    ),
+    "auth_no_header": ReasonExplanation(
+        label="No authentication result present",
+        detail=(
+            "The receiving server recorded no authentication result for this delivery. "
+            "That is not a failure and does not change the score."
+        ),
+    ),
+    "auth_malformed": ReasonExplanation(
+        label="Authentication result unreadable",
+        detail=(
+            "The authentication result header could not be parsed as a valid result, so it "
+            "was ignored rather than guessed at. The score is unaffected."
+        ),
+    ),
+    "auth_authserv_mismatch": ReasonExplanation(
+        label="Authentication result from an unexpected server",
+        detail=(
+            "The topmost authentication result was written by a server that is not on the "
+            "configured trusted list. It may be forged, so it is ignored."
+        ),
+    ),
+    "auth_provider_unvalidated": ReasonExplanation(
+        label="Receiving server not validated",
+        detail=(
+            "The server matches your configured identifier, but this build has not verified "
+            "that the provider protects authentication results from sender injection. "
+            "Evidence stays unverified."
+        ),
+    ),
+    "auth_no_methods": ReasonExplanation(
+        label="Authentication result has no outcome",
+        detail=(
+            "The authentication result header contained no SPF, DKIM or DMARC outcome, so "
+            "nothing could be concluded. The score is unaffected."
+        ),
+    ),
+    "auth_ambiguous": ReasonExplanation(
+        label="Authentication results conflict",
+        detail=(
+            "The result contained conflicting or unrecognised outcomes for the same method. "
+            "No failure was charged, because an ambiguous result is not evidence of failure."
+        ),
+    ),
     "quota exceeded": ReasonExplanation(
         label="AI quota exceeded",
         detail=(

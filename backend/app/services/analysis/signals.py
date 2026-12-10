@@ -298,6 +298,45 @@ def _filename_extensions(filename: str | None) -> list[str]:
     return name.split(".")[-2:]
 
 
+# The human-facing group per signal id, shown as a chip filter on the Detection
+# Findings card. A signal id missing from this table falls back to
+# DEFAULT_CATEGORY at read time; the invariant test
+# test_signal_category_covers_every_weighted_signal fails in review when a new
+# SIGNAL_WEIGHTS id has not been filed here yet.
+SIGNAL_CATEGORY: dict[str, str] = {
+    "reply_to_mismatch": "sender",
+    "lookalike_sender_domain": "sender",
+    "free_mail_sender": "sender",
+    "display_name_brand_mismatch": "sender",
+    "auth_results_unverifiable": "authentication",
+    "dmarc_fail": "authentication",
+    "spf_fail": "authentication",
+    "dkim_fail": "authentication",
+    "auth_results_verified": "authentication",
+    "link_host_count": "url",
+    "url_credential_scheme": "url",
+    "url_credential_path": "url",
+    "url_ip_literal": "url",
+    "url_shortener": "url",
+    "url_reputation_hit": "url",
+    "punycode_host": "url",
+    "suspicious_tld": "url",
+    "deceptive_domain_keyword": "url",
+    "anchor_text_brand_mismatch": "url",
+    "attachment_type_mismatch": "attachment",
+    "archive_attachment": "attachment",
+    "attachment_risky_extension": "attachment",
+    "html_form_count": "content",
+    "missing_date": "content",
+    "newly_registered_domain": "domain",
+    "recently_registered_domain": "domain",
+    "benign_list_unsubscribe": "benign",
+    "benign_domain_whitelisted": "benign",
+}
+
+DEFAULT_CATEGORY = "other"
+
+
 @dataclass(frozen=True, slots=True)
 class Signal:
     """One deterministic signal observation.
@@ -318,6 +357,18 @@ class Signal:
         if not self.evaluated and self.contribution != 0:
             raise ValueError("an unevaluated signal must contribute zero")
 
+    @property
+    def category(self) -> str:
+        """The human-facing group this rule belongs to.
+
+        Category is a function of the id, not a constructor argument: the id
+        already uniquely identifies the rule, and a second argument that must
+        stay in sync with it is a future bug. An unfiled id falls back to
+        ``other`` instead of raising, so a new rule can ship before its
+        category is filed (the invariant test then fails in review).
+        """
+        return SIGNAL_CATEGORY.get(self.id, DEFAULT_CATEGORY)
+
     def as_dict(self) -> dict[str, object]:
         return {
             "id": self.id,
@@ -325,6 +376,7 @@ class Signal:
             "contribution": self.contribution,
             "reason": self.reason,
             "evaluated": self.evaluated,
+            "category": self.category,
         }
 
 
@@ -441,8 +493,9 @@ def lookalike_sender_domain_signal(parsed: Any, attachments: Any = None) -> Sign
 def auth_results_unverifiable_signal(parsed: Any = None, attachments: Any = None) -> Signal:
     """Always emit an unevaluated authentication signal.
 
-    The uploaded header is never parsed or interpreted. Its presence or absence
-    proves nothing because the uploader controls it.
+    Used for every message that does not carry *verified* authentication
+    evidence. An uploaded header is never parsed or interpreted: its presence or
+    absence proves nothing because the uploader controls it.
     """
     return Signal(
         id="auth_results_unverifiable",
@@ -451,6 +504,96 @@ def auth_results_unverifiable_signal(parsed: Any = None, attachments: Any = None
         reason=AUTH_UNVERIFIABLE_REASON,
         evaluated=False,
     )
+
+
+# ---------------------------------------------------------------------------
+# Verified authentication results (mailbox ingestion only).
+#
+# These run only when the evidence row came from the configured mailbox AND the
+# topmost Authentication-Results header matched a configured, validated
+# receiving provider (see app/services/mailbox/trusted.py). Anything else keeps
+# the unevaluated signal above, so an uploaded header can never award or remove
+# points.
+# ---------------------------------------------------------------------------
+
+#: Combined ceiling for all three authentication failures. A message can fail
+#: SPF, DKIM and DMARC at once - they are correlated observations of one delivery
+#: - so the total is capped instead of stacked to 35.
+AUTH_FAILURE_CAP = 30
+
+
+def _verified_auth(auth: Any) -> Any:
+    """Return a :class:`TrustedAuth`-shaped object, or None when not verified."""
+    if auth is None or not getattr(auth, "verified", False):
+        return None
+    if not getattr(auth, "results", None):
+        return None
+    return auth
+
+
+def verified_auth_signals(auth: Any) -> list[Signal]:
+    """Emit one signal per explicitly failed authentication method.
+
+    ``pass``, ``softfail``, ``neutral``, ``none``, ``temperror`` and
+    ``permerror`` never appear here: only an explicit ``fail`` is scored, an
+    absent method is not a failure, and the combined contribution is capped at
+    :data:`AUTH_FAILURE_CAP`.
+
+    Returns an empty list when authentication was not verified, so the caller
+    keeps the honest unevaluated signal instead.
+    """
+    checked = _verified_auth(auth)
+    if checked is None:
+        return []
+
+    order = ("dmarc", "spf", "dkim")
+    emitted: list[Signal] = []
+    total = 0
+    for method in order:
+        if (checked.results or {}).get(method) != "fail":
+            continue
+        weight = SIGNAL_WEIGHTS[f"{method}_fail"]
+        remaining = max(0, AUTH_FAILURE_CAP - total)
+        # The failure is still reported when the cap is already reached; it just
+        # carries no further points, so nothing is silently dropped.
+        contribution = min(weight, remaining)
+        total += contribution
+        emitted.append(
+            Signal(
+                id=f"{method}_fail",
+                severity=SEVERITY_HIGH if method == "dmarc" else SEVERITY_MEDIUM,
+                contribution=contribution,
+                reason=(
+                    f"The receiving server {checked.authserv_id} recorded an explicit "
+                    f"{method.upper()} failure for this delivery. This result came from "
+                    "the mailbox PHISHGUARD authenticated to, not from a header inside "
+                    "the message."
+                ),
+                evaluated=True,
+            )
+        )
+
+    ordered = checked.results or {}
+    summary = ", ".join(
+        f"{method.upper()}={ordered[method]}"
+        for method in ("spf", "dkim", "dmarc")
+        if method in ordered
+    )
+    # A zero-weight marker so the report and the list view can say "authentication
+    # was checked" without inventing points for a passing result.
+    emitted.append(
+        Signal(
+            id="auth_results_verified",
+            severity=SEVERITY_NONE,
+            contribution=SIGNAL_WEIGHTS["auth_results_verified"],
+            reason=(
+                f"Authentication results were verified from {checked.authserv_id}: {summary}. "
+                "A passing result is treated as neutral, not as proof of legitimacy."
+            ),
+            evaluated=True,
+        )
+    )
+    return emitted
 
 
 def link_host_count_signal(parsed: Any, attachments: Any = None) -> Signal | None:
