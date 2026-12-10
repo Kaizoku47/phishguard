@@ -6,6 +6,8 @@ export interface Signal {
   contribution: number;
   reason: string;
   evaluated: boolean;
+  /** Absent on report payloads written before signal categories existed. */
+  category?: string | null;
 }
 
 export interface MissingEvidence {

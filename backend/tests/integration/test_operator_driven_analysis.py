@@ -172,3 +172,72 @@ def test_analyze_rejects_an_unknown_message(analyze_client: TestClient) -> None:
     missing = UUID("11111111-1111-4111-8111-111111111111")
 
     assert analyze_client.post(f"/api/v1/emails/{missing}/analyze").status_code == 404
+
+
+CATEGORIES = {
+    "sender",
+    "authentication",
+    "url",
+    "attachment",
+    "content",
+    "domain",
+    "benign",
+    "other",
+}
+
+
+@pytest.mark.integration
+def test_report_signals_carry_a_category(
+    analyze_client: TestClient, analyze_settings: Settings
+) -> None:
+    evidence_id = asyncio.run(_insert_mailbox_evidence(analyze_settings))
+    assert analyze_client.post(f"/api/v1/emails/{evidence_id}/analyze").status_code == 202
+
+    signals = analyze_client.get(f"/api/v1/emails/{evidence_id}/report").json()["signals"]
+    assert signals
+    for signal in signals:
+        assert signal["category"] in CATEGORIES, signal["id"]
+
+
+@pytest.mark.integration
+def test_report_accepts_rows_written_before_categories(
+    analyze_client: TestClient, analyze_settings: Settings
+) -> None:
+    """A stored signal dict with the five old keys deserializes to category None.
+
+    No migration was needed: signals live in JSONB and the schema has no
+    ``extra="forbid"``. Old rows re-acquire categories the next time the
+    message is analysed.
+    """
+    from sqlalchemy import text
+
+    evidence_id = asyncio.run(_insert_mailbox_evidence(analyze_settings))
+    engine = create_async_engine(analyze_settings.database_url_test, pool_pre_ping=True)
+
+    async def _insert() -> None:
+        async with engine.begin() as connection:
+            await connection.execute(
+                text(
+                    "INSERT INTO analysis_results "
+                    "(email_evidence_id, score, risk_band, signals, intelligence_results, "
+                    " narrative_status, engine_version) VALUES "
+                    "(:eid, 20, 'low', :signals, '{}'::jsonb, 'disabled', '1.0.0')"
+                ),
+                {
+                    "eid": evidence_id,
+                    "signals": (
+                        '[{"id":"reply_to_mismatch","severity":"high",'
+                        '"contribution":20,"reason":"r","evaluated":true}]'
+                    ),
+                },
+            )
+
+    try:
+        asyncio.run(_insert())
+    finally:
+        asyncio.run(engine.dispose())
+
+    response = analyze_client.get(f"/api/v1/emails/{evidence_id}/report")
+    assert response.status_code == 200
+    signal = response.json()["signals"][0]
+    assert signal["category"] is None

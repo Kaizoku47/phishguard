@@ -687,3 +687,48 @@ and geolocation are not."
 
 **Boundary.** This is presentation only. No signal, weight or score changes. The
 reports now claim exactly what the signals support and nothing more.
+
+## 20. Dated change record — 2026-12-10: signal categories
+
+**Decision.** Each signal carries a human-facing category derived from its id
+via one lookup table, and the Detection Findings card can filter on it.
+
+**Why.** The card could not group findings, and the analyst could not tell an
+authentication problem from a link problem without reading every reason string.
+The footer note had to say category and timestamp were not returned, which was
+itself a data gap rather than a property to preserve.
+
+**What changed.**
+
+```text
+app/services/analysis/signals.py  SIGNAL_CATEGORY (28 ids, one place to review)
+Signal.category                   computed property, SIGNAL_CATEGORY.get(id, "other")
+Signal.as_dict()                  adds "category"
+SignalSchema.category             str | None = None, no migration
+```
+
+Category is a function of the id, not a constructor argument: the id already
+uniquely identifies the rule, and a second argument that must stay in sync with
+it across 28 construction sites is a future bug. An unfiled id falls back to
+`other` instead of raising; an invariant test fails in review when a new
+`SIGNAL_WEIGHTS` id has no category filed.
+
+**No migration.** Signals live in JSONB and the schema has no
+`extra="forbid"`, so a stored row with the five original keys deserializes to
+`category: null`; the endpoint returns 200 and the UI shows those rows under
+"All". Rows re-acquire categories the next time the message is analysed.
+
+**Per-signal timestamps are deliberately rejected.** All signals are computed
+in one evaluation pass, so 28 timestamps would be copies of one instant, and
+storing them would make the JSONB differ on every re-run of identical input,
+breaking the documented reproducibility of the score. The footer note now says
+all findings were recorded at the analysis time shown above; if a rule ever
+gains its own evaluation time, that is a schema change with its own spec.
+
+**Frontend.** `Signal` gains `category?: string | null`. The card renders one
+chip per category present (max 8, `other` last) plus "All"; "All" is the
+default, so the default view is unchanged. The finding id line shows
+`<id> · <category>`.
+
+**Boundary.** Presentation and schema additive only: no weight, score, verdict
+or trust-boundary change.

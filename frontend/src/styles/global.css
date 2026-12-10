@@ -520,6 +520,40 @@ button.close-nav {
   white-space: nowrap;
 }
 
+/* Category filter row on the Detection Findings card. Buttons styled as
+   pills; the active one takes the cyan treatment so it reads as selected
+   the same way the sidebar pill does. */
+.filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-bottom: var(--space-4);
+}
+
+.filter-chip {
+  padding: 4px var(--space-3);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-pill);
+  background: var(--surface-inset);
+  color: var(--ice-dim);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  letter-spacing: var(--tracking-wide);
+  text-transform: uppercase;
+  cursor: pointer;
+}
+
+.filter-chip:hover {
+  color: var(--ice);
+  border-color: var(--cyan-line);
+}
+
+.filter-chip.is-active {
+  background: var(--cyan-soft);
+  border-color: var(--cyan-line);
+  color: var(--cyan);
+}
+
 .status-chip--ready {
   border-color: rgba(77, 224, 160, 0.38);
   color: var(--success);
