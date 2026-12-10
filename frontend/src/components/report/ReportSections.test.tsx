@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   AttachmentAnalysisSection,
@@ -236,6 +236,47 @@ describe('Phase 4.2 detailed report sections', () => {
     expect(screen.getByText('0 points — not counted')).toBeTruthy();
     expect(screen.getByText('Date header missing or unreadable')).toBeTruthy();
     expect(screen.queryByText(/phishing detected/i)).toBeNull();
+  });
+
+  it('filters findings by category chips', () => {
+    const bundle = bundleFixture({
+      report: reportFixture({
+        signals: [
+          { id: 'reply_to_mismatch', severity: 'high', contribution: 20, reason: 'Different domain.', evaluated: true, category: 'sender' },
+          { id: 'url_shortener', severity: 'medium', contribution: 12, reason: 'Shortener.', evaluated: true, category: 'url' },
+        ],
+      }),
+    });
+    render(<DetectionFindingsSection bundle={bundle} />);
+
+    expect(screen.getByRole('button', { name: 'All' }).getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByText('Replies would go to a different domain')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'url' }));
+    expect(screen.getByRole('button', { name: 'url' }).getAttribute('aria-pressed')).toBe('true');
+    expect(screen.getByText(/url_shortener/)).toBeTruthy();
+    expect(screen.queryByText('Different domain.')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'All' }));
+    expect(screen.getByText('Different domain.')).toBeTruthy();
+    expect(screen.getByText(/url_shortener/)).toBeTruthy();
+  });
+
+  it('renders findings without a category under All with no chip row', () => {
+    // An old stored payload: the five original keys, no category key at all.
+    const bundle = bundleFixture({
+      report: reportFixture({
+        signals: [
+          { id: 'dmarc_fail', severity: 'high', contribution: 25, reason: 'DMARC failed.', evaluated: true },
+          { id: 'missing_date', severity: 'high', contribution: 5, reason: 'Date missing.', evaluated: true },
+        ],
+      }),
+    });
+    render(<DetectionFindingsSection bundle={bundle} />);
+
+    expect(screen.queryByRole('group', { name: /Filter findings by category/i })).toBeNull();
+    expect(screen.getByText('DMARC failed.')).toBeTruthy();
+    expect(screen.getByText('Date header missing or unreadable')).toBeTruthy();
   });
 
   it('builds final assessment from persisted results with the narrative fallback', () => {
