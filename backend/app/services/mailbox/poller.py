@@ -252,6 +252,12 @@ class MailboxPoller:
                 self._session_factory,
                 self._semaphore,
                 source=SOURCE_MAILBOX,
+                # Collection only. The inbox lists the message; the operator
+                # starts its investigation from the UI, which calls
+                # POST /emails/{id}/analyze. Polling therefore costs one fetch
+                # per message instead of a score, an OTX/RDAP round-trip and an
+                # AI narrative for every newsletter in the mailbox.
+                investigate=False,
             )
         except Exception as exc:  # noqa: BLE001 - classified below
             # A staging or parse rejection is permanent for this message; a

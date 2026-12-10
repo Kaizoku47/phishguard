@@ -90,7 +90,8 @@ describe('Phase 4.1 Full Investigation Report page', () => {
 
     expect(screen.getByText('PHISHGUARD')).toBeTruthy();
     expect(screen.getByRole('heading', { name: 'Full Investigation Report' })).toBeTruthy();
-    expect(screen.getByText(`Evidence ${UUID}`)).toBeTruthy();
+    // The id now sits in its own mono reference line rather than a sentence.
+    expect(screen.getByText(UUID, { selector: '.report-page-evidence code' })).toBeTruthy();
     expect(screen.getByRole('button', { name: /Back to workspace/ })).toBeTruthy();
   });
 

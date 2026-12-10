@@ -144,13 +144,16 @@ export function disconnectMailbox(signal?: AbortSignal): Promise<{ connected: bo
 }
 
 export function fetchEmailList(
-  options: { limit?: number; offset?: number } = {},
+  options: { limit?: number; offset?: number; source?: 'upload' | 'mailbox' } = {},
   signal?: AbortSignal,
 ): Promise<EmailListResponse> {
   const params = new URLSearchParams({
     limit: String(options.limit ?? 25),
     offset: String(options.offset ?? 0),
   });
+  // The mailbox inbox and the report history each own one origin; without this
+  // filter both panels would list the same messages.
+  if (options.source) params.set('source', options.source);
   return getJson<EmailListResponse>(`/api/v1/emails?${params.toString()}`, signal);
 }
 
@@ -219,6 +222,21 @@ function warningFor(label: string, error: unknown): string {
     return `${label} unavailable: ${safeApiMessage(error.status, error.kind)}`;
   }
   return `${label} unavailable: ${safeApiMessage(null, 'server')}`;
+}
+
+/**
+ * Ask the backend to investigate one stored message, then load its report.
+ *
+ * Collection and detection are separate now: a mailbox message arrives parsed
+ * but unscored, so this POST is what produces the deterministic result. The
+ * report fetch that follows returns it in the same shape the upload flow uses.
+ */
+export async function analyseThenFetchInvestigation(
+  uuid: string,
+  signal?: AbortSignal,
+): Promise<InvestigationBundle> {
+  await postJson<{ id: string }>(`/api/v1/emails/${encodeURIComponent(uuid)}/analyze`, {}, signal);
+  return fetchInvestigation(uuid, signal);
 }
 
 export async function fetchInvestigation(

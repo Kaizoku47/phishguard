@@ -79,7 +79,8 @@ describe('Phase 4.2 detailed report sections', () => {
     expect(screen.getAllByText('<bounce@example.test>').length).toBeGreaterThan(0);
     expect(screen.getAllByText('from mail.example.test by mx.example.test').length).toBeGreaterThan(0);
     expect(screen.getAllByText('spf=pass').length).toBeGreaterThan(0);
-    expect(screen.getByText(/it cannot confirm whether SPF, DKIM or DMARC passed/)).toBeTruthy();
+    expect(screen.getByText(/could not be checked here/)).toBeTruthy();
+    expect(screen.getByText(/A missing result is not a pass/)).toBeTruthy();
     expect(screen.queryByText(/SPF passed/)).toBeNull();
   });
 
@@ -101,7 +102,8 @@ describe('Phase 4.2 detailed report sections', () => {
 
     expect(screen.getByText('example.test')).toBeTruthy();
     expect(screen.getByText(/Not confirmed — written by the sender, so it cannot be checked/)).toBeTruthy();
-    expect(screen.getByText(/No WHOIS, DNS, domain-age/)).toBeTruthy();
+    // RDAP domain age IS checked; the note only disclaims the rest.
+    expect(screen.getByText(/Domain registration age is checked through RDAP/)).toBeTruthy();
     expect(screen.getByText('Authentication could not be checked')).toBeTruthy();
   });
 

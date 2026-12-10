@@ -55,6 +55,8 @@ function EmptyLine({ children }: { children: ReactNode }) {
   return <p className="panel-empty">{children}</p>;
 }
 
+const AUTH_VERIFIED_SIGNALS = new Set(['auth_results_verified', 'dmarc_fail', 'spf_fail', 'dkim_fail']);
+
 export function EmailMetadataSection({ bundle }: { bundle: InvestigationBundle }) {
   const { metadata } = bundle;
   const received = headerValues(metadata.headers, 'received');
@@ -63,12 +65,22 @@ export function EmailMetadataSection({ bundle }: { bundle: InvestigationBundle }
   const addresses = (values: string[] | null | undefined) =>
     Array.isArray(values) && values.length > 0 ? values.join(', ') : NA;
 
+  // The receiving server can only vouch for mail it actually delivered. For a
+  // manually uploaded .eml there is no such server, so the caution applies; for
+  // mailbox ingestion the auth_results_verified signal says it was checked.
+  const authVerified = bundle.report.signals.some(
+    (signal) => signal.evaluated && AUTH_VERIFIED_SIGNALS.has(signal.id),
+  );
+  const note = authVerified
+    ? undefined
+    : 'Header values are written by the sender, so they are shown but never counted. This message did not arrive through a mailbox PHISHGUARD authenticated to, so SPF, DKIM and DMARC could not be checked here. A missing result is not a pass.';
+
   return (
     <SectionShell
       id="report-section-metadata"
       title="Email Metadata & Header Analysis"
       description="Extracted values and explicitly unverifiable authentication inputs."
-      note="Header values are written by the sender, so they are shown but never counted. PHISHGUARD has no trusted receiving server, so it cannot confirm whether SPF, DKIM or DMARC passed. A missing result is not a pass."
+      note={note}
     >
       <dl className="report-field-grid">
         <Field label="Subject" value={display(metadata.subject)} />
@@ -131,7 +143,7 @@ export function SenderDomainSection({ bundle }: { bundle: InvestigationBundle })
       id="report-section-sender"
       title="Sender & Domain Analysis"
       description="Sender-claimed identity, derived domain and stored domain observations."
-      note="Sender values are claims, not verified identity. No WHOIS, DNS, domain-age or geolocation check is implemented."
+      note="Sender values are claims, not verified identity. Domain registration age is checked through RDAP; WHOIS registrant details, DNS records and geolocation are not."
     >
       <dl className="report-field-grid">
         <Field label="Sender address" value={display(metadata.from_address)} />
@@ -193,9 +205,17 @@ export function UrlAnalysisSection({ bundle }: { bundle: InvestigationBundle }) 
         <EmptyLine>No URLs were returned by the metadata endpoint. This is not a safety verdict.</EmptyLine>
       ) : (
         <div className="table-scroll">
-          <table className="data-table">
+          {/* The defanged form is a copy-paste aid, not a fact about the link, so
+              it lives under the URL instead of in a column of its own: four
+              columns of near-identical monospace strings could not be scanned. */}
+          <table className="data-table data-table--urls">
+            <colgroup>
+              <col className="col-url" />
+              <col className="col-host" />
+              <col className="col-reputation" />
+            </colgroup>
             <thead>
-              <tr><th scope="col">Original URL</th><th scope="col">Display form</th><th scope="col">Host</th><th scope="col">Reputation</th></tr>
+              <tr><th scope="col">URL</th><th scope="col">Host</th><th scope="col">Reputation</th></tr>
             </thead>
             <tbody>
               {links.map((link, index) => {
@@ -204,13 +224,22 @@ export function UrlAnalysisSection({ bundle }: { bundle: InvestigationBundle }) 
                 const entry = host === NA ? undefined : intelligence.domains[host];
                 return (
                   <tr key={index}>
-                    <td><code>{raw}</code></td>
-                    <td><code>{raw === NA ? NA : defang(raw)}</code></td>
-                    <td><code>{host}</code></td>
                     <td>
-                      {entry
-                        ? `${display(entry.provider)} · reputation ${entry.reputation ?? NA} · pulses ${entry.pulse_count ?? NA}`
-                        : `${NO_RESULT} — not checked, by design`}
+                      <code className="url-raw">{raw}</code>
+                      {raw !== NA && <span className="url-defanged">safe form {defang(raw)}</span>}
+                    </td>
+                    <td><code className="url-host">{host}</code></td>
+                    <td>
+                      {entry ? (
+                        <span className="intel-result">
+                          <span className="intel-provider">{display(entry.provider)}</span>
+                          <span className="intel-detail">
+                            reputation {entry.reputation ?? NA} · pulses {entry.pulse_count ?? NA}
+                          </span>
+                        </span>
+                      ) : (
+                        <span className="intel-empty">{NO_RESULT} — not checked, by design</span>
+                      )}
                     </td>
                   </tr>
                 );
@@ -373,18 +402,47 @@ export function DetectionFindingsSection({ bundle }: { bundle: InvestigationBund
         <EmptyLine>No deterministic signals were returned. The score is still authoritative for the stored evidence.</EmptyLine>
       ) : (
         <div className="table-scroll">
-          <table className="data-table">
+          {/* Fixed column widths: left to the engine, the explanation took two
+              thirds of the row and squeezed the finding name into one narrow
+              column where the id and its label collided. */}
+          <table className="data-table data-table--findings">
+            <colgroup>
+              <col className="col-finding" />
+              <col className="col-severity" />
+              <col className="col-status" />
+              <col className="col-points" />
+              <col />
+            </colgroup>
             <thead>
-              <tr><th scope="col">Finding</th><th scope="col">Severity</th><th scope="col">Status</th><th scope="col">Contribution</th><th scope="col">Explanation</th></tr>
+              <tr>
+                <th scope="col">Finding</th>
+                <th scope="col">Severity</th>
+                <th scope="col">Status</th>
+                <th scope="col" className="is-numeric">Points</th>
+                <th scope="col">Explanation</th>
+              </tr>
             </thead>
             <tbody>
               {signals.map((signal, index) => (
                 <tr key={`${signal.id}-${index}`}>
-                  <td><code>{signal.id}</code><span>{signalTitle(signal.id)}</span></td>
-                  <td>{display(signal.severity)}</td>
-                  <td>{signal.evaluated ? 'Counted in the score' : NOT_CHECKED}</td>
-                  <td>{signal.evaluated ? `${signal.contribution} points` : '0 points — not counted'}</td>
-                  <td>{display(signal.reason)}</td>
+                  <td>
+                    <span className="finding-name">{signalTitle(signal.id)}</span>
+                    <code className="finding-id">{signal.id}</code>
+                  </td>
+                  <td>
+                    <span className={`severity-badge severity-badge--${signal.severity}`}>
+                      {display(signal.severity)}
+                    </span>
+                  </td>
+                  <td>
+                    <span className={signal.evaluated ? 'finding-status is-counted' : 'finding-status is-skipped'}>
+                      {signal.evaluated ? 'Counted in the score' : NOT_CHECKED}
+                    </span>
+                  </td>
+                  <td className="is-numeric">
+                    {signal.evaluated ? `${signal.contribution} points` : '0 points — not counted'}
+                  </td>
+                  <td className="finding-reason">{display(signal.reason)}</td>
                 </tr>
               ))}
             </tbody>
@@ -444,7 +502,7 @@ export function FinalAssessmentSection({ bundle }: { bundle: InvestigationBundle
 
       <div className="report-subblock">
         <h4 className="surface-title">Important limitations</h4>
-        <ul className="report-signal-list">
+        <ul className="report-note-list">
           <li>Risk band is an automated score range, not a phishing verdict.</li>
           <li>{missingAuth ? 'SPF, DKIM and DMARC outcomes could not be verified from uploaded headers.' : 'No authentication missing-evidence record was returned; this is not proof of authentication success.'}</li>
           <li>Threat-intelligence results are advisory observations; absence of a result is not a clean verdict.</li>
@@ -454,7 +512,7 @@ export function FinalAssessmentSection({ bundle }: { bundle: InvestigationBundle
 
       <div className="report-subblock">
         <h4 className="surface-title">Suggested analyst next steps</h4>
-        <ul className="report-signal-list">
+        <ul className="report-note-list">
           {urlCount > 0 && <li>Review the extracted URLs manually in an isolated environment; this report does not visit them.</li>}
           {attachmentCount > 0 && <li>Check attachment SHA-256 digests against an approved external sandbox; no malware scan is performed here.</li>}
           {missingAuth && <li>Verify SPF, DKIM and DMARC at the real receiving mail gateway.</li>}
