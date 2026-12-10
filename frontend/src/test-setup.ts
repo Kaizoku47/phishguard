@@ -3,7 +3,10 @@
  *
  * `matchMedia` is the only one needed today: the shell uses it to switch the
  * hamburger between the desktop collapse and the mobile overlay. Without it,
- * every App test throws on mount.
+ * every App test throws on mount. `scrollIntoView` exists in real browsers
+ * (the shell scrolls the report into view after an investigation) but not in
+ * jsdom; App.tsx calls it unguarded, and the resulting unhandled rejection
+ * fails CI even when every assertion passes.
  */
 
 type MediaQueryListener = (event: MediaQueryListEvent) => void;
@@ -30,3 +33,9 @@ if (typeof window !== 'undefined' && typeof window.matchMedia !== 'function') {
 }
 
 export {};
+
+if (typeof window !== 'undefined' && typeof Element !== 'undefined') {
+  if (typeof Element.prototype.scrollIntoView !== 'function') {
+    Element.prototype.scrollIntoView = () => {};
+  }
+}

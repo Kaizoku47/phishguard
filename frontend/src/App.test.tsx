@@ -263,7 +263,19 @@ describe('PHISHGUARD Pass 1.1.1 frontend corrections', () => {
         return { ok: true, status: 202, json: async () => ({ id: UUID }) } as Response;
       }
       if (url.endsWith('/report')) {
-        return { ok: true, status: 200, json: async () => ({}) } as Response;
+        return { ok: true, status: 200, json: async () => ({
+          email_id: UUID,
+          score: 0,
+          risk_band: 'low',
+          signals: [],
+          missing_evidence: [],
+          intelligence: { domains: {}, hashes: {}, missing: [] },
+          narrative: null,
+          narrative_status: 'disabled',
+          narrative_reason: null,
+          engine_version: '1.0.0',
+          created_at: '2026-11-16T10:25:00Z',
+        }) } as Response;
       }
       throw new Error(`unexpected ${url}`);
     });
