@@ -152,3 +152,40 @@ def test_newest_message_is_first(list_client: TestClient) -> None:
     items = list_client.get("/api/v1/emails").json()["items"]
 
     assert [item["id"] for item in items] == [second, first]
+
+
+@pytest.mark.integration
+def test_source_filter_separates_uploads_from_collected_mail(
+    list_client: TestClient,
+) -> None:
+    """The report history and the mailbox inbox must not show each other's rows."""
+    upload = list_client.post(
+        "/api/v1/emails", content=MESSAGE, headers={"Content-Type": "message/rfc822"}
+    )
+    assert upload.status_code == 201
+    email_id = upload.json()["id"]
+
+    uploads = list_client.get("/api/v1/emails", params={"source": "upload"}).json()
+    assert [item["id"] for item in uploads["items"]] == [email_id]
+    assert uploads["total"] == 1
+
+    mailbox = list_client.get("/api/v1/emails", params={"source": "mailbox"}).json()
+    assert mailbox == {"items": [], "total": 0, "limit": 25, "offset": 0}
+
+    # No filter still means "everything", so the behaviour the tests above rely
+    # on is unchanged.
+    everything = list_client.get("/api/v1/emails").json()
+    assert everything["total"] == 1
+
+
+@pytest.mark.integration
+def test_an_unknown_source_returns_an_empty_page(list_client: TestClient) -> None:
+    upload = list_client.post(
+        "/api/v1/emails", content=MESSAGE, headers={"Content-Type": "message/rfc822"}
+    )
+    assert upload.status_code == 201
+
+    body = list_client.get("/api/v1/emails", params={"source": "nonsense"}).json()
+
+    assert body["items"] == []
+    assert body["total"] == 0

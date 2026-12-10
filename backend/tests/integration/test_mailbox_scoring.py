@@ -1,4 +1,9 @@
-"""End-to-end: a mailbox message scores on verified authentication only."""
+"""End-to-end: a mailbox message scores on verified authentication only.
+
+Polling itself no longer investigates: collection and detection are separate, so
+each test here runs the operator-driven step (``run_investigation``) explicitly.
+What is under test is the *scoring rule*, not the trigger.
+"""
 
 from __future__ import annotations
 
@@ -27,6 +32,17 @@ SPOOFED_INBOX_MESSAGE = (
 )
 
 
+async def investigate_after_poll(poller: Any, factory: Any) -> None:
+    """Run the operator-triggered investigation for the one collected message."""
+    from app.models import EmailEvidence
+    from app.services.analysis.service import run_investigation
+
+    async with factory() as session:
+        evidence_id = await session.scalar(select(EmailEvidence.id))
+    assert evidence_id is not None
+    await run_investigation(evidence_id, factory, poller._settings)
+
+
 async def ingest_one(tmp_path: Any, monkeypatch: pytest.MonkeyPatch, payload: bytes) -> Any:
     poller, factory, engine = await make_poller(tmp_path)
     live = FakeLive(uids=[1])
@@ -34,6 +50,7 @@ async def ingest_one(tmp_path: Any, monkeypatch: pytest.MonkeyPatch, payload: by
     install_fake(monkeypatch, live)
     counters = await poller.poll_once()
     assert counters["ingested"] == 1
+    await investigate_after_poll(poller, factory)
     return factory, engine
 
 
@@ -132,6 +149,7 @@ async def test_an_unvalidated_authserv_id_keeps_authentication_unverified(
     install_fake(monkeypatch, live)
     try:
         await poller.poll_once()
+        await investigate_after_poll(poller, factory)
         async with factory() as session:
             analysis = await session.scalar(select(AnalysisResult))
         assert analysis is not None

@@ -14,18 +14,26 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 
 from app.api.dependencies import SessionFactoryDep, SettingsDep
-from app.core.exceptions import UnsupportedMediaTypeError
+from app.core.exceptions import NotFoundError, ParsingNotCompleteError, UnsupportedMediaTypeError
 from app.models import AnalysisResult, EmailEvidence, ParsedEmail
-from app.models.email_evidence import SOURCE_UPLOAD, STATUS_DELETED
+from app.models.email_evidence import (
+    SOURCE_UPLOAD,
+    STATUS_DELETED,
+    STATUS_PARSE_FAILED,
+    STATUS_PARSED,
+)
+from app.services.analysis.service import run_investigation
 from app.services.evidence import EvidenceStore
 from app.services.ingestion import (
     delete_evidence,
     get_attachments,
+    get_evidence,
     get_metadata,
     get_status,
     ingest_message,
     verify_integrity,
 )
+from app.services.mailbox.trusted import evaluate as evaluate_trusted_auth
 
 router = APIRouter()
 
@@ -37,6 +45,19 @@ class UploadResponse(BaseModel):
     size_bytes: int
     sha256: str
     received_at: str | None = None
+
+
+class AnalyzeResponse(BaseModel):
+    """Result of an operator-requested investigation.
+
+    The score is echoed because the caller already needs the report fetch; this
+    simply avoids a second round-trip to discover the analysis exists.
+    """
+
+    id: UUID
+    status: str
+    score: int
+    risk_band: str
 
 
 class EmailListItem(BaseModel):
@@ -147,50 +168,62 @@ def _iso(value: Any) -> str | None:
     return value.isoformat() if value is not None else None
 
 
-def _auth_status(source: str, signals: Any) -> str:
-    """Summarise verified authentication for the list row.
+def _auth_status(
+    source: str,
+    headers: dict[str, Any] | None,
+    trusted_authserv_ids: list[str],
+) -> str:
+    """Summarise verified authentication for one list row.
 
-    ``verified`` means the results came from the configured mailbox and a
-    validated receiving provider. Everything else stays ``unverified`` so the UI
-    never implies a check happened when it did not.
+    This deliberately reads the *parsed headers*, not the stored analysis
+    result. Detection is now operator-driven, so a freshly collected mailbox
+    message has no analysis row yet; deriving the chip from analysis would make
+    every un-investigated message claim "unverified" even when the receiving
+    provider wrote a valid SPF/DKIM/DMARC verdict.
+
+    ``verified`` still means exactly what it did before: the results came from
+    the configured mailbox and a validated receiving provider. Everything else
+    stays ``unverified`` so the UI never implies a check happened when it did
+    not.
     """
-    if source != "mailbox" or not isinstance(signals, list):
+    if source != "mailbox":
         return "unverified"
-    ids = {
-        item.get("id")
-        for item in signals
-        if isinstance(item, dict) and item.get("evaluated") is True
-    }
-    if "auth_results_verified" in ids:
-        return "verified"
-    return "unverified"
+    verdict = evaluate_trusted_auth(headers, trusted_authserv_ids, source=source)
+    return "verified" if verdict.verified else "unverified"
 
 
 @router.get("/emails", response_model=EmailListResponse)
 async def list_emails(
     session_factory: SessionFactoryDep,
+    settings: SettingsDep,
+    source: str | None = Query(default=None),
     limit: int = Query(default=25, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ) -> EmailListResponse:
-    """List stored investigations, newest first.
+    """List stored evidence, newest first.
 
     The application is single-user and local, so there is no per-tenant filter:
     every row belongs to the operator. Deleted evidence is excluded.
+
+    ``source`` narrows the list to one origin. The mailbox inbox passes
+    ``mailbox`` and the report history passes ``upload``, so neither panel can
+    show a message the other owns. An unknown value returns an empty page
+    instead of silently listing everything.
     """
+    filters = [EmailEvidence.status != STATUS_DELETED]
+    if source is not None:
+        filters.append(EmailEvidence.source == source)
+
     async with session_factory() as session:
         total = (
-            await session.scalar(
-                select(func.count())
-                .select_from(EmailEvidence)
-                .where(EmailEvidence.status != STATUS_DELETED)
-            )
+            await session.scalar(select(func.count()).select_from(EmailEvidence).where(*filters))
         ) or 0
         rows = (
             await session.execute(
                 select(EmailEvidence, ParsedEmail, AnalysisResult)
                 .outerjoin(ParsedEmail, ParsedEmail.email_evidence_id == EmailEvidence.id)
                 .outerjoin(AnalysisResult, AnalysisResult.email_evidence_id == EmailEvidence.id)
-                .where(EmailEvidence.status != STATUS_DELETED)
+                .where(*filters)
                 .order_by(EmailEvidence.received_at.desc(), EmailEvidence.id.desc())
                 .limit(limit)
                 .offset(offset)
@@ -210,7 +243,9 @@ async def list_emails(
             score=analysis.score if analysis is not None else None,
             risk_band=analysis.risk_band if analysis is not None else None,
             auth_status=_auth_status(
-                evidence.source, analysis.signals if analysis is not None else None
+                evidence.source,
+                parsed.headers if parsed is not None else None,
+                settings.trusted_authserv_ids,
             ),
         )
         for evidence, parsed, analysis in rows
@@ -269,6 +304,56 @@ async def email_integrity(
     session_factory: SessionFactoryDep,
 ) -> IntegrityResponse:
     return IntegrityResponse(**await verify_integrity(email_id, _store(settings), session_factory))
+
+
+@router.post("/emails/{email_id}/analyze", response_model=AnalyzeResponse, status_code=202)
+async def analyze_email(
+    email_id: UUID,
+    settings: SettingsDep,
+    session_factory: SessionFactoryDep,
+) -> AnalyzeResponse:
+    """Run the investigation for one stored message, on the operator's request.
+
+    Collection and detection are separate: mailbox polling only stores and
+    parses a message, so the operator decides what gets scored. Calling this
+    twice is safe — the analysis layer keeps at most one result per evidence
+    record and returns the existing one rather than scoring again.
+
+    202 rather than 200 because the external intelligence and narrative calls
+    happen in the request; the UI then reads the report endpoint.
+    """
+    evidence = await get_evidence(email_id, session_factory)
+    if evidence.status == STATUS_DELETED:
+        raise NotFoundError
+    if evidence.status not in (STATUS_PARSED, STATUS_PARSE_FAILED):
+        raise ParsingNotCompleteError
+
+    # An existing result is returned as-is. Re-running would repeat the external
+    # intelligence and narrative calls (tens of seconds) and overwrite a stored
+    # narrative with an identical one.
+    async with session_factory() as session:
+        existing = await session.scalar(
+            select(AnalysisResult).where(AnalysisResult.email_evidence_id == email_id)
+        )
+    if existing is not None:
+        return AnalyzeResponse(
+            id=email_id,
+            status="analysed",
+            score=existing.score,
+            risk_band=existing.risk_band,
+        )
+
+    try:
+        result = await run_investigation(email_id, session_factory, settings)
+    except NotFoundError as exc:
+        # No parsed row: the message was stored but the parse produced nothing.
+        raise ParsingNotCompleteError from exc
+    return AnalyzeResponse(
+        id=email_id,
+        status="analysed",
+        score=result.score,
+        risk_band=result.risk_band,
+    )
 
 
 @router.delete("/emails/{email_id}", response_model=DeleteResponse)

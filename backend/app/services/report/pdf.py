@@ -494,13 +494,22 @@ def render_report_pdf(snapshot: ReportExportSnapshot) -> bytes:
             ]
         )
     )
-    story.append(
-        _p(
-            "Header values are sender-controlled. SPF, DKIM and DMARC outcomes are "
-            "not evaluated by this application; absent results are not passes.",
-            NOTE,
-        )
+    # Only warn when authentication was genuinely not checked. A mailbox
+    # delivery carries the receiving server's verdict, and the PDF must not
+    # contradict the signal it just printed.
+    auth_checked = any(
+        s.evaluated and s.id in {"auth_results_verified", "dmarc_fail", "spf_fail", "dkim_fail"}
+        for s in snapshot.analysis.signals
     )
+    if not auth_checked:
+        story.append(
+            _p(
+                "Header values are sender-controlled. This message did not arrive through "
+                "a mailbox PHISHGUARD authenticated to, so SPF, DKIM and DMARC could not "
+                "be checked. Absent results are not passes.",
+                NOTE,
+            )
+        )
 
     story.extend(_heading("3. Sender & Domain Analysis"))
     story.append(
@@ -523,11 +532,22 @@ def render_report_pdf(snapshot: ReportExportSnapshot) -> bytes:
                     )
                     or "No matching result returned",
                 ),
-                ("Authentication outcome", "Not verified — sender-controlled header not evaluated"),
+                (
+                    "Authentication outcome",
+                    "Verified against the receiving server's record"
+                    if auth_checked
+                    else "Not checked — sender-controlled header not evaluated",
+                ),
             ]
         )
     )
-    story.append(_p("No WHOIS, DNS, domain-age or geolocation check is implemented.", NOTE))
+    story.append(
+        _p(
+            "Domain registration age is checked through RDAP. WHOIS registrant details, "
+            "DNS records and geolocation are not.",
+            NOTE,
+        )
+    )
 
     story.extend(_heading("4. URL Analysis"))
     story.append(
