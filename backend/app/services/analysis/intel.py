@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
-from urllib.parse import quote, urlparse, urlsplit
+from urllib.parse import quote, unquote, urlparse, urlsplit
 
 from pydantic import SecretStr
 
@@ -886,8 +886,9 @@ def collect_intelligence(parsed: Any, attachments: Any, settings: Settings) -> I
     """Collect supplementary OTX data without changing deterministic scoring.
 
     Provider failures are recorded as missing intelligence and never raised to
-    the caller. No URL from the message is fetched: only normalized domains and
-    attachment digests are used as indicators against the fixed OTX endpoint.
+    the caller. No URL from the message is fetched: normalized domains, URL
+    indicators and attachment digests are sent to the fixed OTX endpoint, and
+    no connection is ever made to a host taken from message content.
     """
     result = IntelligenceResult()
 
@@ -912,17 +913,27 @@ def collect_intelligence(parsed: Any, attachments: Any, settings: Settings) -> I
             hashes.append(_normalize_hash(digest))
 
     urls: list[str] = []
+    encoded_urls: dict[str, str] = {}
     for link in getattr(parsed, "links", []) or []:
         url = link.get("url") if isinstance(link, dict) else getattr(link, "url", None)
         if not isinstance(url, str):
             continue
-        with contextlib.suppress(IntelligenceUnavailableError):
-            urls.append(_normalize_url(url))
+        try:
+            indicator = _normalize_url(url)
+        except IntelligenceUnavailableError:
+            continue
+        # The bucket is keyed by the plain URL so the report can match a link
+        # against its result without re-implementing the percent-encoding; the
+        # encoded form is only for the request path.
+        rebuilt = unquote(indicator)
+        if rebuilt in encoded_urls:
+            continue
+        urls.append(rebuilt)
+        encoded_urls[rebuilt] = indicator
 
     for operation, indicators, target_bucket, result_bucket in (
         ("domain", dict.fromkeys(domains), "domains", result.domains),
         ("hash", dict.fromkeys(hashes), "hashes", result.hashes),
-        ("url", dict.fromkeys(urls), "urls", result.urls),
     ):
         ordered = list(indicators)
         for indicator in ordered[:MAX_LOOKUPS_PER_OPERATION]:
@@ -936,6 +947,18 @@ def collect_intelligence(parsed: Any, attachments: Any, settings: Settings) -> I
         for indicator in ordered[MAX_LOOKUPS_PER_OPERATION:]:
             target = f"{PROVIDER_ID}:{target_bucket}:{indicator}"
             result.missing.append(_missing(target, "lookup_limit_reached"))
+
+    # URL lookups use the same shared guard; the URL itself is never visited.
+    for plain in urls[:MAX_LOOKUPS_PER_OPERATION]:
+        target = f"{PROVIDER_ID}:urls:{plain}"
+        try:
+            value = _lookup("url", encoded_urls[plain], settings)
+        except IntelligenceUnavailableError as exc:
+            result.missing.append(_missing(target, exc.reason))
+            continue
+        result.urls[plain] = value
+    for plain in urls[MAX_LOOKUPS_PER_OPERATION:]:
+        result.missing.append(_missing(f"{PROVIDER_ID}:urls:{plain}", "lookup_limit_reached"))
 
     if not getattr(settings, "rdap_enabled", True):
         return result

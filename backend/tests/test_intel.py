@@ -528,6 +528,45 @@ def test_collect_intelligence_never_fetches_email_urls(monkeypatch: pytest.Monke
         assert target.startswith(b"/api/v1/indicators/") or target == b"/rdap/dns.json"
 
 
+def test_url_results_are_keyed_by_the_plain_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The report matches a link to its result without re-encoding the URL."""
+    intel._CACHE.clear()
+    connection = FakeConnection(http_response(200, {"pulse_info": {"count": 3}}))
+    patch_network(monkeypatch, connection)
+    settings = make_settings(PHISHGUARD_OTX_API_KEY="test-otx-key")
+    parsed = SimpleNamespace(
+        from_address="a@example.com",
+        links=[{"url": "https://attacker.test/a?b=c#frag", "host": "attacker.test"}],
+    )
+
+    result = collect_intelligence(parsed, [], settings)
+
+    # The fragment is dropped; the key stays plain so the report can match it.
+    assert list(result.urls) == ["https://attacker.test/a?b=c"]
+    # The percent-encoded form is only in the request path, not the stored key.
+    assert (
+        b"/api/v1/indicators/url/https%3A%2F%2Fattacker.test%2Fa%3Fb%3Dc/general" in connection.sent
+    )
+
+
+def test_url_lookups_are_bounded_per_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    intel._CACHE.clear()
+    connection = FakeConnection(http_response(200, {"pulse_info": {"count": 0}}))
+    patch_network(monkeypatch, connection)
+    settings = make_settings(PHISHGUARD_OTX_API_KEY="test-otx-key")
+    links = [{"url": f"https://h{i}.test/x", "host": f"h{i}.test"} for i in range(8)]
+    parsed = SimpleNamespace(from_address="a@example.com", links=links)
+
+    result = collect_intelligence(parsed, [], settings)
+
+    assert len(result.urls) == intel.MAX_LOOKUPS_PER_OPERATION
+    targets = {item["target"] for item in result.missing}
+    assert f"otx:urls:https://h{intel.MAX_LOOKUPS_PER_OPERATION}.test/x" in targets
+    for item in result.missing:
+        if item["target"].startswith("otx:urls:"):
+            assert item["reason"] == "lookup_limit_reached"
+
+
 # -- HTTP response framing ----------------------------------------------------
 
 

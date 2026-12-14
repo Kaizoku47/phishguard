@@ -113,7 +113,11 @@ npx vitest run
 VITE_API_BASE_URL=https://phishguard.example.invalid npm run build
 ```
 
-Current baseline: backend **800 passed**, frontend **195 passed**.
+Current baseline: backend **811 passed**, frontend **205 passed**.
+
+Node **20.19+ is required** (Vite 7, Vitest 5). A system Node 18 fails `vitest`,
+`npm run build` and `test_ci_frontend_guard.py` with a `crypto.hash` error or
+"Node 20+ required" — check `node -v` before blaming a code change.
 
 Integration tests need the test database (`phishguard_test` on 127.0.0.1:5434)
 and run migrations against it. They refuse to touch anything else.

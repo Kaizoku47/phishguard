@@ -114,11 +114,13 @@ describe('Phase 4.2 detailed report sections', () => {
         links: [
           { url: long, host: 'sub.example.test' },
           { url: 'http://unknown.test/x', host: 'unknown.test' },
+          { url: 'http://unrecorded.test/y', host: 'unrecorded.test' },
         ],
       },
       report: reportFixture({
         intelligence: {
           domains: { 'sub.example.test': { provider: 'otx', reputation: 0, pulse_count: 0 } },
+          urls: { 'http://unknown.test/x': { provider: 'otx', reputation: -1, pulse_count: 5 } },
           hashes: {},
           missing: [],
         },
@@ -127,9 +129,12 @@ describe('Phase 4.2 detailed report sections', () => {
     const { container } = render(<UrlAnalysisSection bundle={bundle} />);
 
     expect(screen.getAllByText(long).length).toBeGreaterThan(0);
-    expect(screen.getByText(new RegExp(`hxxps://sub\\[\\.\\]example\\[\\.\\]test`))).toBeTruthy();
+    expect(screen.getByText(new RegExp(`hxxps://sub\\[\\.]example\\[\\.]test`))).toBeTruthy();
     expect(screen.getByText(/reputation 0 · pulses 0/)).toBeTruthy();
-    expect(screen.getByText(/No matching record — not checked, by design/)).toBeTruthy();
+    // A pulse hit on the link itself is shown next to the link.
+    expect(screen.getByText(/reputation -1 · pulses 5/)).toBeTruthy();
+    expect(screen.getByText('No matching record')).toBeTruthy();
+    expect(screen.getByText(/Checked against OTX, no record found. The link was never visited./)).toBeTruthy();
     expect(container.querySelector('a[href]')).toBeNull();
     expect(screen.getByText(/never fetched, resolved or visited/i)).toBeTruthy();
   });
@@ -213,8 +218,30 @@ describe('Phase 4.2 detailed report sections', () => {
     expect(screen.getByText('api_key_not_configured')).toBeTruthy();
     expect(screen.getByText('malformed_response')).toBeTruthy();
     expect(screen.getByText('lookup_limit_reached')).toBeTruthy();
-    expect(screen.getByText(/No results were returned. This does not mean the indicator is benign./)).toBeTruthy();
+    // The domain table has a row; URL and hash are empty and say so.
+    expect(screen.getAllByText(/No results were returned. This does not mean the indicator is benign./)).toHaveLength(2);
     expect(screen.getByText(/Zero pulses or null values are not proof of benign status/)).toBeTruthy();
+  });
+
+  it('lists URL indicators and marks a zero value as not a clean result', () => {
+    const bundle = bundleFixture({
+      report: reportFixture({
+        intelligence: {
+          domains: { 'up.test': { provider: 'otx', reputation: 0, pulse_count: 0 } },
+          urls: { 'http://hit.test/x': { provider: 'otx', reputation: -1, pulse_count: 5 } },
+          hashes: {},
+          missing: [],
+        },
+      }),
+    });
+    render(<ThreatIntelligenceSection bundle={bundle} />);
+
+    // URL lookups reach the section at all — they were collected and scored,
+    // but no table listed them.
+    expect(screen.getByText('URL indicators')).toBeTruthy();
+    expect(screen.getByText('http://hit.test/x')).toBeTruthy();
+    // A bare 0 reads like a measurement; each zero carries its own caveat.
+    expect(screen.getAllByText('Zero is not proof of benign status.')).toHaveLength(2);
   });
 
   it('preserves evaluated and unevaluated findings without inventing verdicts', () => {

@@ -732,3 +732,55 @@ default, so the default view is unchanged. The finding id line shows
 
 **Boundary.** Presentation and schema additive only: no weight, score, verdict
 or trust-boundary change.
+
+## 21. Dated change record — 2026-12-14: URL reputation keyed and shown
+
+**Context.** §16 says URL reputation shipped. Two defects made it useless in the
+report, and the previous handoff recorded the wrong cause ("URLs never checked").
+
+**What was actually wrong.**
+
+1. `collect_intelligence` stored URL results under the percent-encoded indicator
+   (`https%3A%2F%2F…`), because `_normalize_url` exists to build a request path.
+   The frontend cannot rebuild that encoding, so a stored result could never be
+   matched to the link it described.
+2. The URL table read only `intelligence.domains[host]`. A URL-level pulse hit
+   was fetched, stored and scored (`url_reputation_hit`, 20) and still never
+   displayed.
+3. "No matching record" ran into the explanation on one line, so a missing
+   result read like a finding.
+
+**What changed.**
+
+```text
+app/services/analysis/intel.py   result.urls keyed by the plain URL, fragment
+                                 stripped; encoded form kept only for the
+                                 request path (unquote imported)
+app/services/analysis/signals.py unchanged — url_reputation_signal already read
+                                 the bucket and already fired
+frontend ReportSections.tsx      URL table checks intelligence.urls[url] first,
+                                 then falls back to intelligence.domains[host]
+                                 two-line empty state (title + detail)
+frontend ReportSections.tsx      Threat Intelligence gains a URL indicators
+                                 table; a 0 or null value carries its own
+                                 caveat line instead of reading as a measurement
+global.css                       .intel-empty becomes a flex column with
+                                 .intel-empty-title and .intel-empty-detail
+```
+
+**Why key by the plain URL.** The bucket is data, and the consumer is a browser
+that holds the link text. Encoding is a property of one provider's URL path, so
+it belongs in the request, not in the stored key. The fragment is stripped
+because it is never sent to a server and would split one link into two keys.
+
+**Boundary.** Unchanged and non-negotiable: no URL is fetched, resolved or
+visited. Only the link text goes to `otx.alienvault.com` as an indicator.
+`test_collect_intelligence_never_fetches_email_urls` still pins that every
+connection goes to the OTX host or the RDAP bootstrap host, and every request
+path starts with `/api/v1/indicators/` or is `/rdap/dns.json`. Redirect chains,
+page content and live behaviour stay unknown by design — a product boundary,
+not a backlog item.
+
+**Tests.** `backend/tests/test_intel.py`: results are keyed by the plain URL; URL
+lookups are bounded per message. `ReportSections.test.tsx`: a URL-level hit is
+shown next to its link, and the no-record state is asserted as two lines.

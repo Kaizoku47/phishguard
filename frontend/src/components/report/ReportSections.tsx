@@ -200,7 +200,7 @@ export function UrlAnalysisSection({ bundle }: { bundle: InvestigationBundle }) 
       id="report-section-urls"
       title="URL Analysis"
       description="URLs extracted from message bodies as text evidence."
-      note="These URLs are never fetched, resolved or visited. A missing reputation result is not a safety verdict. No normalized-URL field is returned by the API."
+      note="These URLs are never fetched, resolved or visited. Only the link text is sent to the reputation provider as an indicator. A missing reputation result is not a safety verdict."
     >
       {links.length === 0 ? (
         <EmptyLine>No URLs were returned by the metadata endpoint. This is not a safety verdict.</EmptyLine>
@@ -222,7 +222,13 @@ export function UrlAnalysisSection({ bundle }: { bundle: InvestigationBundle }) 
               {links.map((link, index) => {
                 const raw = display(link.url, NA);
                 const host = display(link.host, NA);
-                const entry = host === NA ? undefined : intelligence.domains[host];
+                // URLs are keyed by the plain link minus the fragment (the
+                // same normalization the collector applies), so a pulse hit on
+                // the link itself can be shown next to the link.
+                const urlEntry =
+                  raw !== NA ? intelligence.urls?.[raw.split('#')[0]] : undefined;
+                const domainEntry = host === NA ? undefined : intelligence.domains[host];
+                const entry = urlEntry ?? domainEntry;
                 return (
                   <tr key={index}>
                     <td>
@@ -239,7 +245,12 @@ export function UrlAnalysisSection({ bundle }: { bundle: InvestigationBundle }) 
                           </span>
                         </span>
                       ) : (
-                        <span className="intel-empty">{NO_RESULT} — not checked, by design</span>
+                        <span className="intel-empty">
+                          <span className="intel-empty-title">{NO_RESULT}</span>
+                          <span className="intel-empty-detail">
+                            Checked against OTX, no record found. The link was never visited.
+                          </span>
+                        </span>
                       )}
                     </td>
                   </tr>
@@ -328,6 +339,29 @@ export function ThreatIntelligenceSection({ bundle }: { bundle: InvestigationBun
   const entries = (values: Record<string, { provider?: string | null; reputation?: number | null; pulse_count?: number | null }>) =>
     Object.entries(values || {});
 
+  // A zero or a null is the provider saying nothing about the indicator. Printed
+  // alone it reads like a measurement, so it gets the same two-line state as the
+  // URL table: the value, then what it does and does not mean.
+  const value = (raw: number | null | undefined) => {
+    if (raw === null || raw === undefined) {
+      return (
+        <span className="intel-empty">
+          <span className="intel-empty-title">No value returned</span>
+          <span className="intel-empty-detail">The provider sent no value for this indicator.</span>
+        </span>
+      );
+    }
+    if (raw === 0) {
+      return (
+        <span className="intel-empty">
+          <span className="intel-empty-title">0</span>
+          <span className="intel-empty-detail">Zero is not proof of benign status.</span>
+        </span>
+      );
+    }
+    return String(raw);
+  };
+
   const table = (title: string, values: ReturnType<typeof entries>) => (
     <div className="report-subblock">
       <h4 className="surface-title">{title}</h4>
@@ -344,8 +378,8 @@ export function ThreatIntelligenceSection({ bundle }: { bundle: InvestigationBun
                 <tr key={indicator}>
                   <td><code>{indicator}</code></td>
                   <td>{display(entry.provider)}</td>
-                  <td>{entry.reputation ?? 'No value returned'}</td>
-                  <td>{entry.pulse_count ?? 'No value returned'}</td>
+                  <td>{value(entry.reputation)}</td>
+                  <td>{value(entry.pulse_count)}</td>
                 </tr>
               ))}
             </tbody>
@@ -363,6 +397,7 @@ export function ThreatIntelligenceSection({ bundle }: { bundle: InvestigationBun
       note="Reputation and pulse values are shown exactly as returned. Zero pulses or null values are not proof of benign status. Provider failures are never converted into malicious findings."
     >
       {table('Domain indicators', entries(intelligence.domains))}
+      {table('URL indicators', entries(intelligence.urls ?? {}))}
       {table('Hash indicators', entries(intelligence.hashes))}
 
       <div className="report-subblock">

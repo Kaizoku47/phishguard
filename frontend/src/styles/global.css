@@ -1750,8 +1750,20 @@ button.close-nav {
 }
 
 .intel-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   color: var(--muted-deep);
+}
+
+.intel-empty .intel-empty-title {
   font-style: italic;
+}
+
+.intel-empty .intel-empty-detail {
+  font-size: var(--text-2xs);
+  font-style: italic;
+  opacity: 0.85;
 }
 
 .severity-badge {
