@@ -23,6 +23,7 @@ from app.services.analysis.intel import (
     IntelligenceUnavailableError,
     _is_unsafe_address,
     collect_intelligence,
+    lookup_dns,
     lookup_domain,
     lookup_hash,
 )
@@ -37,6 +38,10 @@ def make_settings(**overrides: Any) -> Settings:
         "PHISHGUARD_OTX_API_KEY": None,
         "PHISHGUARD_INTEL_TIMEOUT_SECONDS": 2,
         "PHISHGUARD_INTEL_MAX_RESPONSE_BYTES": 4096,
+        # Off by default so a test that does not care about DNS or location never
+        # makes a request; those tests turn them on explicitly.
+        "PHISHGUARD_DNS_CHECKS_ENABLED": False,
+        "PHISHGUARD_GEO_ENABLED": False,
     }
     values.update(overrides)
     return Settings(_env_file=None, **values)  # type: ignore[arg-type]
@@ -127,6 +132,18 @@ class TrickleConnection(FakeConnection):
         return self.chunks.pop(0)
 
 
+class SequenceConnection(FakeConnection):
+    """Returns one prepared response per request, in order."""
+
+    def __init__(self, responses: list[bytes]) -> None:
+        super().__init__(b"")
+        self.responses = list(responses)
+
+    def sendall(self, data: bytes) -> None:
+        self.sent += data
+        self._buffer = self.responses.pop(0) if self.responses else b""
+
+
 class FakeContext:
     def __init__(self, connection: FakeConnection) -> None:
         self.connection = connection
@@ -139,7 +156,9 @@ class FakeContext:
 
 # The complete set of hosts this application may ever contact. Anything else is
 # a failure, which is what makes the SSRF guard testable rather than aspirational.
-ALLOWED_HOSTS = {OTX_HOST, intel.RDAP_BOOTSTRAP_HOST}
+# cloudflare-dns.com is the DNS-over-HTTPS resolver used only for the sender MX
+# question, and openipdata.org answers only about the mail host address.
+ALLOWED_HOSTS = {OTX_HOST, intel.RDAP_BOOTSTRAP_HOST, intel.DNS_DOH_HOST, intel.GEO_HOST}
 
 
 @pytest.fixture(autouse=True)
@@ -158,6 +177,7 @@ def patch_network(
     connection: FakeConnection,
     answers: list[tuple[Any, str]] | None = None,
     extra_hosts: set[str] | None = None,
+    ptr: str | None = "primary-mail.test",
 ) -> FakeContext:
     context = FakeContext(connection)
     allowed = ALLOWED_HOSTS | (extra_hosts or set())
@@ -168,7 +188,13 @@ def patch_network(
         selected = answers or [(2, "93.184.216.34")]
         return [(family, 2, 6, "", (address, port)) for family, address in selected]
 
+    def fake_gethostbyaddr(address: str) -> tuple[str, list[str], list[str]]:
+        if ptr is None:
+            raise intel.socket.herror(1, "Unknown host")
+        return (ptr, [], [address])
+
     monkeypatch.setattr(intel.socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(intel.socket, "gethostbyaddr", fake_gethostbyaddr)
     monkeypatch.setattr(intel.socket, "socket", lambda family, kind: connection)
     monkeypatch.setattr(intel.ssl, "create_default_context", lambda: context)
     return context
@@ -508,7 +534,9 @@ def test_collect_intelligence_records_missing_without_network() -> None:
 def test_collect_intelligence_never_fetches_email_urls(monkeypatch: pytest.MonkeyPatch) -> None:
     connection = FakeConnection(http_response(200, {"reputation": 0}))
     patch_network(monkeypatch, connection)
-    settings = make_settings(PHISHGUARD_OTX_API_KEY="test-otx-key")
+    settings = make_settings(
+        PHISHGUARD_OTX_API_KEY="test-otx-key", PHISHGUARD_DNS_CHECKS_ENABLED=True
+    )
     parsed = SimpleNamespace(
         from_address="a@example.com",
         links=[{"url": "https://attacker.test/path", "host": "attacker.test"}],
@@ -520,12 +548,17 @@ def test_collect_intelligence_never_fetches_email_urls(monkeypatch: pytest.Monke
     # The URL is sent to OTX as an *indicator*, never contacted directly: no
     # connection is ever made to a host taken from message content.
     hosts = set(re.findall(rb"Host: ([^\r]+)", connection.sent))
-    assert hosts <= {b"otx.alienvault.com", b"data.iana.org"}
+    assert hosts <= {b"otx.alienvault.com", b"data.iana.org", b"cloudflare-dns.com"}
     for line in connection.sent.split(b"\r\n"):
         if not line.startswith(b"GET "):
             continue
         target = line.split(b" ")[1]
-        assert target.startswith(b"/api/v1/indicators/") or target == b"/rdap/dns.json"
+        assert (
+            target.startswith(b"/api/v1/indicators/")
+            or target == b"/rdap/dns.json"
+            # The only DNS question asked is about the claimed sender domain.
+            or target == b"/dns-query?name=example.com&type=MX"
+        )
 
 
 def test_url_results_are_keyed_by_the_plain_url(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -565,6 +598,216 @@ def test_url_lookups_are_bounded_per_message(monkeypatch: pytest.MonkeyPatch) ->
     for item in result.missing:
         if item["target"].startswith("otx:urls:"):
             assert item["reason"] == "lookup_limit_reached"
+
+
+# -- Sender DNS checks --------------------------------------------------------
+
+
+def mx_response(records: list[tuple[int, str]], status: int = 0) -> bytes:
+    payload: dict[str, Any] = {"Status": status}
+    if records:
+        payload["Answer"] = [
+            {"name": "example.com.", "type": 15, "TTL": 300, "data": f"{preference} {exchange}"}
+            for preference, exchange in records
+        ]
+    return http_response(200, payload)
+
+
+def test_lookup_dns_returns_mail_exchangers_and_the_primary_reverse_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = FakeConnection(mx_response([(20, "mx2.example.com."), (10, "mx1.example.com.")]))
+    patch_network(monkeypatch, connection, extra_hosts={"mx1.example.com"}, ptr="Mx1.Example.COM.")
+
+    value = lookup_dns("Example.COM", make_settings())
+
+    assert value == {
+        "provider": "dns",
+        "exists": True,
+        "mail_exchangers": ["mx1.example.com", "mx2.example.com"],
+        "primary_address": "93.184.216.34",
+        "reverse_names": ["mx1.example.com"],
+    }
+    assert b"Host: cloudflare-dns.com" in connection.sent
+    assert b"GET /dns-query?name=example.com&type=MX HTTP/1.1" in connection.sent
+    assert b"Accept: application/dns-json" in connection.sent
+
+
+def test_lookup_dns_reports_no_mail_exchanger_and_skips_the_reverse_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    patch_network(monkeypatch, FakeConnection(mx_response([])))
+
+    value = lookup_dns("example.com", make_settings())
+
+    # [] is an answer; the reverse lookup was never asked, so it stays null.
+    assert value["mail_exchangers"] == []
+    assert value["primary_address"] is None
+    assert value["reverse_names"] is None
+
+
+def test_lookup_dns_marks_a_non_existent_domain_as_not_existing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    patch_network(monkeypatch, FakeConnection(mx_response([], status=3)))
+
+    value = lookup_dns("does-not-exist.test", make_settings())
+
+    assert value["exists"] is False
+    assert value["mail_exchangers"] == []
+
+
+def test_lookup_dns_without_a_reverse_record_is_an_empty_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    patch_network(
+        monkeypatch,
+        FakeConnection(mx_response([(10, "mx1.example.com.")])),
+        extra_hosts={"mx1.example.com"},
+        ptr=None,
+    )
+
+    value = lookup_dns("example.com", make_settings())
+
+    assert value["reverse_names"] == []
+
+
+def geo_response(address: str = "93.184.216.34", **overrides: Any) -> bytes:
+    payload: dict[str, Any] = {
+        "ip": address,
+        "country_code": "US",
+        "country_name": "United States",
+        "city_name": "Mountain View",
+        "latitude": 37.3861,
+        "longitude": -122.0839,
+        "asn": 15169,
+        "as_name": "GOOGLE",
+        "org": "Google LLC",
+    }
+    payload.update(overrides)
+    return http_response(200, payload)
+
+
+def test_geo_returns_country_and_network_without_coordinates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = FakeConnection(geo_response())
+    patch_network(monkeypatch, connection)
+
+    value = intel.lookup_geo("93.184.216.34", make_settings())
+
+    assert value == {
+        "provider": "openipdata",
+        "ip": "93.184.216.34",
+        "country_code": "US",
+        "country_name": "United States",
+        "city": "Mountain View",
+        "asn": 15169,
+        "network": "Google LLC",
+    }
+    # Coordinates are dropped on purpose: they are noise for a shared server.
+    assert "latitude" not in value
+    assert b"Host: openipdata.org" in connection.sent
+    assert b"GET /json/93.184.216.34 HTTP/1.1" in connection.sent
+
+
+def test_geo_refuses_a_private_address_without_a_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = FakeConnection(geo_response("10.0.0.1"))
+    patch_network(monkeypatch, connection)
+
+    with pytest.raises(IntelligenceUnavailableError, match="invalid_indicator"):
+        intel.lookup_geo("10.0.0.1", make_settings())
+    assert connection.sent == b""
+
+
+def test_geo_discards_a_reply_about_another_address(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    patch_network(monkeypatch, FakeConnection(geo_response("1.1.1.1")))
+
+    with pytest.raises(IntelligenceUnavailableError, match="malformed_response"):
+        intel.lookup_geo("93.184.216.34", make_settings())
+
+
+def test_collect_intelligence_records_the_mail_host_location(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = SequenceConnection([mx_response([(10, "mx1.example.com.")]), geo_response()])
+    patch_network(monkeypatch, connection, extra_hosts={"mx1.example.com"})
+    settings = make_settings(
+        PHISHGUARD_DNS_CHECKS_ENABLED=True,
+        PHISHGUARD_GEO_ENABLED=True,
+        PHISHGUARD_RDAP_ENABLED=False,
+    )
+
+    result = collect_intelligence(
+        SimpleNamespace(from_address="a@example.com", links=[]), [], settings
+    )
+
+    assert result.dns["example.com"]["primary_address"] == "93.184.216.34"
+    assert result.geo["example.com"]["country_code"] == "US"
+
+
+def test_collect_intelligence_records_a_failed_geo_lookup_as_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = SequenceConnection(
+        [mx_response([(10, "mx1.example.com.")]), http_response(500, {})]
+    )
+    patch_network(monkeypatch, connection, extra_hosts={"mx1.example.com"})
+    settings = make_settings(
+        PHISHGUARD_DNS_CHECKS_ENABLED=True,
+        PHISHGUARD_GEO_ENABLED=True,
+        PHISHGUARD_RDAP_ENABLED=False,
+    )
+
+    result = collect_intelligence(
+        SimpleNamespace(from_address="a@example.com", links=[]), [], settings
+    )
+
+    assert result.geo == {}
+    assert {"target": "geo:mail_host:example.com", "reason": "provider_server_error"} in (
+        result.missing
+    )
+
+
+def test_lookup_dns_resolver_failure_is_a_gap(monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_network(monkeypatch, FakeConnection(mx_response([], status=2)))
+
+    with pytest.raises(IntelligenceUnavailableError, match="dns_query_failed"):
+        lookup_dns("example.com", make_settings())
+
+
+def test_collect_intelligence_records_a_failed_dns_lookup_as_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    patch_network(monkeypatch, FakeConnection(mx_response([], status=2)))
+    settings = make_settings(PHISHGUARD_DNS_CHECKS_ENABLED=True)
+
+    result = collect_intelligence(
+        SimpleNamespace(from_address="a@example.com", links=[]), [], settings
+    )
+
+    assert result.dns == {}
+    assert {"target": "dns:mail_exchangers:example.com", "reason": "dns_query_failed"} in (
+        result.missing
+    )
+
+
+def test_collect_intelligence_skips_dns_when_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = FakeConnection(mx_response([(10, "mx1.example.com.")]))
+    patch_network(monkeypatch, connection, extra_hosts={"mx1.example.com"})
+
+    result = collect_intelligence(
+        SimpleNamespace(from_address="a@example.com", links=[]), [], make_settings()
+    )
+
+    assert result.dns == {}
+    assert b"/dns-query" not in connection.sent
 
 
 # -- HTTP response framing ----------------------------------------------------
@@ -1043,11 +1286,20 @@ def test_rdap_uses_only_bootstrap_listed_hosts(monkeypatch: pytest.MonkeyPatch) 
             {"eventAction": "registration", "eventDate": "2026-11-29T00:00:00Z"},
             {"eventAction": "expiration", "eventDate": "2027-11-29T00:00:00Z"},
         ],
+        "status": ["client transfer prohibited"],
+        "nameservers": [{"ldhName": "NS1.Example.COM"}, {"ldhName": "not a host name"}],
         "entities": [
             {
                 "roles": ["registrar"],
                 "vcardArray": ["vcard", [["fn", {}, "text", "Example Registrar"]]],
-            }
+            },
+            {
+                "roles": ["registrant"],
+                "vcardArray": [
+                    "vcard",
+                    [["fn", {}, "text", None], ["org", {}, "text", "Example Ltd"]],
+                ],
+            },
         ],
     }
     connection = FakeConnection(http_response(200, payload))
@@ -1059,6 +1311,11 @@ def test_rdap_uses_only_bootstrap_listed_hosts(monkeypatch: pytest.MonkeyPatch) 
     assert value["registered_at"].startswith("2026-11-29")
     assert value["age_days"] >= 0
     assert value["registrar"] == "Example Registrar"
+    # The WHOIS-equivalent fields the report now shows.
+    assert value["registrant"] == "Example Ltd"
+    assert value["expires_at"].startswith("2027-11-29")
+    assert value["status"] == ["client transfer prohibited"]
+    assert value["nameservers"] == ["ns1.example.com"]
     assert b"Host: rdap.example.test" in connection.sent
 
 

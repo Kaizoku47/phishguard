@@ -167,6 +167,14 @@ REASON_EXPLANATIONS: dict[str, ReasonExplanation] = {
         detail="The provider's hostname could not be resolved to an address.",
         retryable=True,
     ),
+    "dns_query_failed": ReasonExplanation(
+        label="Resolver had no answer",
+        detail=(
+            "The DNS resolver could not answer the mail-exchanger question for this "
+            "domain. The gap is recorded as missing evidence; it is not a finding."
+        ),
+        retryable=True,
+    ),
     "unsafe_dns_answer": ReasonExplanation(
         label="Blocked by a safety rule",
         detail=(

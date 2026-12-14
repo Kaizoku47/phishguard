@@ -31,6 +31,28 @@ export interface RegistrationEntry {
   registered_at?: string | null;
   age_days?: number | null;
   registrar?: string | null;
+  registrant?: string | null;
+  expires_at?: string | null;
+  status?: string[] | null;
+  nameservers?: string[] | null;
+}
+
+export interface GeoEntry {
+  provider?: string | null;
+  ip?: string | null;
+  country_code?: string | null;
+  country_name?: string | null;
+  city?: string | null;
+  asn?: number | null;
+  network?: string | null;
+}
+
+export interface DnsEntry {
+  provider?: string | null;
+  exists?: boolean | null;
+  mail_exchangers?: string[] | null;
+  primary_address?: string | null;
+  reverse_names?: string[] | null;
 }
 
 export interface Intelligence {
@@ -38,6 +60,8 @@ export interface Intelligence {
   hashes: Record<string, ReputationEntry>;
   urls?: Record<string, ReputationEntry>;
   registrations?: Record<string, RegistrationEntry>;
+  dns?: Record<string, DnsEntry>;
+  geo?: Record<string, GeoEntry>;
   missing: MissingEvidence[];
 }
 

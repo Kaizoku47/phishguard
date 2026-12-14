@@ -63,7 +63,7 @@ backend/                    Django-free FastAPI service, Python 3.12
     email/                  MIME parser (bounded, no execution)
     evidence/               content-addressed evidence store
     ingestion.py            the authoritative ingest pipeline both modes use
-    analysis/               signals, score, intel (OTX+RDAP), agent (NVIDIA NIM),
+    analysis/               signals, score, intel (OTX+RDAP+DNS), agent (NVIDIA NIM),
                             reasons (plain-language), service (persist)
     report/                 PDF export from a validated snapshot
     mailbox/                client (IMAPS), poller, trusted (auth evaluation),
@@ -113,7 +113,7 @@ npx vitest run
 VITE_API_BASE_URL=https://phishguard.example.invalid npm run build
 ```
 
-Current baseline: backend **811 passed**, frontend **205 passed**.
+Current baseline: backend **823 passed**, frontend **209 passed**.
 
 Node **20.19+ is required** (Vite 7, Vitest 5). A system Node 18 fails `vitest`,
 `npm run build` and `test_ci_frontend_guard.py` with a `crypto.hash` error or
@@ -139,7 +139,9 @@ and run migrations against it. They refuse to touch anything else.
 ## State of the work
 
 Done and verified: upload pipeline, parsing, deterministic scoring with plain
-language reasons, PDF export, threat intel (OTX URL/domain/hash + RDAP age),
+language reasons, PDF export, threat intel (OTX URL/domain/hash, RDAP age and
+ WHOIS-style registration fields, sender MX, reverse DNS and mail host location,
+ all evidence only),
 optional AI narrative, local request guard, mailbox ingestion with trusted auth
 evaluation, mailbox connect UI, landing page, two-page UI with per-page headers.
 

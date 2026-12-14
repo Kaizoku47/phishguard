@@ -102,9 +102,144 @@ describe('Phase 4.2 detailed report sections', () => {
 
     expect(screen.getByText('example.test')).toBeTruthy();
     expect(screen.getByText(/Not confirmed — written by the sender, so it cannot be checked/)).toBeTruthy();
-    // RDAP domain age IS checked; the note only disclaims the rest.
-    expect(screen.getByText(/Domain registration age is checked through RDAP/)).toBeTruthy();
+    // Registration data and mail host facts ARE checked; the note disclaims the rest.
+    expect(screen.getByText(/Registration data comes from the registry's RDAP service/)).toBeTruthy();
     expect(screen.getByText('Authentication could not be checked')).toBeTruthy();
+  });
+
+  it('shows the registration record and the mail host location as evidence only', () => {
+    const bundle = bundleFixture({
+      metadata: { from_address: 'billing@mail.example.test' },
+      report: reportFixture({
+        intelligence: {
+          domains: {},
+          hashes: {},
+          // RDAP is keyed by the registrable domain; the card must find it.
+          registrations: {
+            'example.test': {
+              provider: 'rdap',
+              registered_at: '2026-12-10T00:00:00Z',
+              age_days: 4,
+              registrar: 'Example Registrar',
+              registrant: null,
+              nameservers: ['ns1.example.test'],
+              status: ['client transfer prohibited'],
+            },
+          },
+          geo: {
+            'mail.example.test': {
+              provider: 'openipdata',
+              ip: '93.184.216.34',
+              country_name: 'United States',
+              country_code: 'US',
+              city: 'Mountain View',
+              asn: 15169,
+              network: 'Google LLC',
+            },
+          },
+          missing: [],
+        },
+      }),
+    });
+    render(<SenderDomainSection bundle={bundle} />);
+
+    expect(screen.getByText('Example Registrar')).toBeTruthy();
+    // A redacted registrant says so instead of looking like a failed lookup.
+    expect(screen.getByText('Not published by the registry')).toBeTruthy();
+    expect(screen.getByText('ns1.example.test')).toBeTruthy();
+    expect(screen.getByText('United States · US')).toBeTruthy();
+    expect(screen.getByText('AS15169')).toBeTruthy();
+    expect(screen.getByText(/not the person who sent the message/)).toBeTruthy();
+  });
+
+  it('shows the sender DNS answers and keeps a gap apart from a no-record answer', () => {
+    const bundle = bundleFixture({
+      metadata: { from_address: 'billing@mail.example.test' },
+      report: reportFixture({
+        intelligence: {
+          domains: {},
+          hashes: {},
+          dns: {
+            'mail.example.test': {
+              provider: 'dns',
+              exists: true,
+              mail_exchangers: ['mx1.example.test'],
+              reverse_names: null,
+            },
+          },
+          missing: [],
+        },
+      }),
+    });
+    render(<SenderDomainSection bundle={bundle} />);
+
+    expect(screen.getByText('mx1.example.test')).toBeTruthy();
+    // Not determined is a gap, not a "no record" answer.
+    expect(screen.getByText('Not determined')).toBeTruthy();
+    expect(screen.queryByText(/No reverse record/)).toBeNull();
+  });
+
+  it('reports an empty DNS answer as no record and not as a verdict', () => {
+    const bundle = bundleFixture({
+      metadata: { from_address: 'billing@example.test' },
+      report: reportFixture({
+        intelligence: {
+          domains: {},
+          hashes: {},
+          dns: {
+            'example.test': {
+              provider: 'dns',
+              exists: false,
+              mail_exchangers: [],
+              reverse_names: [],
+            },
+          },
+          missing: [],
+        },
+      }),
+    });
+    render(<SenderDomainSection bundle={bundle} />);
+
+    expect(screen.getByText('No — the domain publishes no records')).toBeTruthy();
+    expect(screen.getByText('No mail exchanger record — not a verdict')).toBeTruthy();
+    expect(screen.getByText('No reverse record — not a verdict')).toBeTruthy();
+  });
+
+  it('lists evidence-backed signals in the section they belong to', () => {
+    // A URL pulse hit used to be invisible in the URL section while the
+    // Findings table listed it, so the two blocks contradicted each other.
+    const signals = [
+      {
+        id: 'url_reputation_hit',
+        severity: 'high',
+        contribution: 20,
+        reason: 'Provider evidence about the link.',
+        evaluated: true,
+        category: 'url',
+      },
+      {
+        id: 'benign_domain_whitelisted',
+        severity: 'none',
+        contribution: -20,
+        reason: 'Provider lists the sender domain.',
+        evaluated: true,
+        category: 'benign',
+      },
+    ];
+    const bundle = bundleFixture({
+      metadata: {
+        from_address: 'security@paypal.com',
+        links: [{ url: 'http://bad.test/x', host: 'bad.test' }],
+      },
+      report: reportFixture({ signals }),
+    });
+
+    const urls = render(<UrlAnalysisSection bundle={bundle} />);
+    expect(screen.getByText(/Link appears in threat-intelligence pulses/)).toBeTruthy();
+    urls.unmount();
+
+    render(<SenderDomainSection bundle={bundle} />);
+    expect(screen.getByText(/Sender domain is on the provider whitelist/)).toBeTruthy();
   });
 
   it('shows URL text, defanged display, host reputation and no anchors', () => {

@@ -784,3 +784,108 @@ not a backlog item.
 **Tests.** `backend/tests/test_intel.py`: results are keyed by the plain URL; URL
 lookups are bounded per message. `ReportSections.test.tsx`: a URL-level hit is
 shown next to its link, and the no-record state is asserted as two lines.
+
+## 22. Dated change record — 2026-12-14: sender DNS checks
+
+**Gap.** The Sender card said WHOIS registrant details, DNS records and
+geolocation are not checked. Domain age was already covered by RDAP (§16), so DNS
+was the one remaining true claim. This record closes the DNS part and keeps WHOIS
+and geolocation out deliberately.
+
+**What is checked.** Two read-only questions about the domain in the From
+address, and nothing else:
+
+```text
+mail exchanger   DNS MX                  -> dns{<sender domain>: {exists, mail_exchangers}}
+reverse record   PTR of the primary MX   -> the same entry, reverse_names
+```
+
+**Why DNS-over-HTTPS and not dnspython.** `socket.getaddrinfo` only asks for
+address records, so the standard library cannot ask the MX question at all. The
+options were a new dependency (dnspython), a hand-written DNS packet parser, or
+the resolver's JSON interface. The JSON interface wins: no new dependency
+(rule 7), no second socket or packet parser to review, and it reuses the pinned,
+capped, redirect-refusing client that already carries OTX and RDAP. The cost is
+one fixed host, `cloudflare-dns.com`; `PHISHGUARD_DNS_CHECKS_ENABLED=false`
+removes it, and the sender domain is the only value sent to it.
+
+**Rejected.** WHOIS needs a parser dependency and its servers rate-limit hard.
+Geolocation needs a data file or another API. Neither changes a verdict today, so
+both wait for a consumer.
+
+**No score change, on purpose.** No signal reads the new bucket yet. A send-only
+domain legitimately publishes no MX (marketing senders use an ESP subdomain), so a
+weight needs its own false-positive review with the owner. The entry is evidence
+the analyst reads in the Sender card, exactly like the domain reputation row.
+
+**Gaps stay gaps.** `mail_exchangers` and `reverse_names` are `null` when the
+answer was not determined and `[]` when the resolver answered with no record. The
+card prints "Not determined" for the first and "No ... record — not a verdict" for
+the second. NXDOMAIN is an answer (`exists: false`), because "this domain does not
+exist" is a fact about the claim, not a failed lookup. Any other resolver failure
+is recorded in `intelligence.missing` with `dns_query_failed`.
+
+**Limit stated in the report.** The real sending host is unknown: `Received`
+headers are sender-controlled claims. The reverse lookup therefore asks about the
+primary mail host, and the card labels the row that way. A PTR record proves the
+address has a name, nothing more.
+
+**Tests.** `backend/tests/test_intel.py`: MX plus reverse name, no-MX skip,
+NXDOMAIN, no-PTR, resolver failure recorded as missing, the disabled flag, and the
+guard test now pins the resolver host and the only DNS path ever asked.
+`ReportSections.test.tsx`: a gap and a "no record" answer read differently.
+
+## 23. Dated change record — 2026-12-14: WHOIS data and mail host location
+
+**Decision.** Close the last two names on the Sender card's "not checked" list,
+but not by opening a port-43 WHOIS client. Registration data is read through
+RDAP, the registry's own HTTPS service and the official WHOIS replacement, and
+one keyless HTTPS geolocation lookup describes the primary mail host.
+
+**What was already there.** §16 shipped RDAP for registration age only:
+`{registered_at, age_days, registrar}`. The rest of the WHOIS record was in the
+same response and was thrown away.
+
+**What is read now.**
+
+```text
+RDAP domain object   registrant (fn/org), expiration date, status[],
+                     nameservers[].ldhName  -> registrations{<domain>}
+GEOLOCATION          country, city, ASN, network of the primary mail host
+                     -> geo{<sender domain>}
+DNS                  primary_address of the mail host -> dns{<sender domain>}
+```
+
+**Rejected: port-43 WHOIS.** It is plaintext TCP with no TLS and no pinned,
+certificate-verified connection, so any hop can rewrite the registrant. Section 5
+of SECURITY.md makes HTTPS plus pinning the price of an outbound request, and a
+registrant name is exactly the field an attacker would want to forge. It would
+also need a per-registry text parser. RDAP returns the same registry data over
+HTTPS from a host the IANA bootstrap names, as structured JSON.
+
+**Rejected: a geolocation database.** MaxMind needs an account, a licence key and
+a data file that must be refreshed: a dependency, a download and a staleness
+problem for one display row. A keyless HTTPS lookup costs one request and no
+state. The provider is fixed (`openipdata.org`) and the only value sent is the
+mail host address that DNS already returned.
+
+**What is stored, and what is not.** Country, city and network only. Latitude,
+longitude and postal code are dropped: they describe a shared server, not a
+person, and storing them invites a claim the data cannot support. `registrant` is
+usually absent because gTLDs redact it; the card says "Not published by the
+registry", which is a fact about the registry, not a failed lookup.
+
+**Boundary.** Still read-only, still no URL fetched, still one connection per
+hostname from a fixed list. Three switches now trim the surface independently:
+`PHISHGUARD_RDAP_ENABLED`, `PHISHGUARD_DNS_CHECKS_ENABLED`,
+`PHISHGUARD_GEO_ENABLED`. Geolocation needs the DNS result, so it does nothing
+when DNS checks are off.
+
+**No score change.** Nothing reads `geo` and no weight changed. A mail host in a
+hosting range is weak evidence about a message, and a country is weaker still.
+
+**Tests.** `test_intel.py`: RDAP registrant, expiry, status and nameservers; geo
+parse; private-address refusal without a request; a reply about another address
+discarded; geo recorded in the collection; a failed geo lookup recorded as
+missing. `ReportSections.test.tsx`: the registrable-domain key is found from a
+subdomain sender, and a redacted registrant reads as redaction.
