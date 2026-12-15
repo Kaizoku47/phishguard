@@ -75,7 +75,8 @@ backend/                    Django-free FastAPI service, Python 3.12
     report/                 PDF export from a validated snapshot
     mailbox/                client (IMAPS), poller, trusted (auth evaluation),
                             credentials (0600 file), settings_bridge
-  alembic/versions/         0001 baseline, 0002 ingestion, 0003 mailbox
+  alembic/versions/         0001 baseline, 0002 ingestion, 0003 mailbox,
+                            0004 analyst_verdict
   tests/                    unit + integration (real test PostgreSQL)
 
 frontend/                   Vite + React 19 + TypeScript, no router dependency
@@ -142,15 +143,36 @@ and run migrations against it. They refuse to touch anything else.
   boundary, it needs a line there.
 - **Manual provider validation:** `docs/MAILBOX-CHECKLIST.md` — the procedure and
   the list of providers actually validated (Gmail only, 2026-12-07).
+- **Analyst verdict boundary:** `docs/ARCHITECTURE.md` §25 and `docs/SECURITY.md`
+  §8. The verdict is a human record, not a score input.
 
 ## State of the work
 
 Done and verified: upload pipeline, parsing, deterministic scoring with plain
 language reasons, PDF export, threat intel (OTX URL/domain/hash, RDAP age and
- WHOIS-style registration fields, sender MX, reverse DNS and mail host location,
- all evidence only),
-optional AI narrative, local request guard, mailbox ingestion with trusted auth
-evaluation, mailbox connect UI, landing page, two-page UI with per-page headers.
+WHOIS-style registration fields, sender MX, reverse DNS and mail host location,
+all evidence only), optional AI narrative, local request guard, mailbox ingestion
+with trusted auth evaluation, mailbox connect UI, landing page, two-page UI with
+per-page headers.
+
+Report clarity and analyst input (2026-12-15):
+
+- Gap 5: a reputation record with zero pulses shows "No community data", not a
+  measured zero. One helper, `intelState()`, is used in all four report places.
+- Gap 6: finding labels split into not checked, checked — neutral, checked — cap
+  reached, checked — benign and counted. The web report and PDF use the same
+  rule. No stored data or score changed.
+- Gap 7: a human analyst verdict (`malicious`, `safe`, `needs_review`) lives on
+  `email_evidence` with migration `0004`. `PUT /api/v1/emails/{id}/verdict` sets
+  or clears it and writes one `analyst_verdict_set` audit event. The report and
+  PDF show it beside the automated score. The scoring engine and the agent never
+  read it. Proved in the local app end to end (API, PDF, browser, audit).
+- Gap 8: the AI narrative boundary stays closed. `store_narrative()` writes only
+  the narrative columns and the agent runs after the score is committed. No code
+  change was needed. Recorded in `docs/ARCHITECTURE.md` §25.
+
+These changes are in stacked PRs #42 (docs scope), #43 (gap 5), #44 (gap 6) and
+#45 (gap 7). Retarget each PR to `main` when its base merges.
 
 Proven on real mail: Gmail end to end — external delivery ingested, Gmail's own
 header trusted, forged `dmarc=fail` and forged `dmarc=pass` headers both stripped
@@ -187,3 +209,5 @@ Open:
 - `alembic check` will fail if you change a model without generating a revision.
 - The frontend asserts the report contains no `<a>` links; making nav anchors
   will break tests by design.
+- The analyst verdict sits on `email_evidence`, not on `analysis_results`, so
+  re-analysis cannot erase it. No scoring code or agent tool may read it.
