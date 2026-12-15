@@ -10,7 +10,7 @@ import {
   UrlAnalysisSection,
 } from './ReportSections';
 import EvidenceIntegritySection from './EvidenceIntegritySection';
-import { intelState } from './report-utils';
+import { intelState, signalStatus } from './report-utils';
 import type { InvestigationBundle, Report } from '../../api/types';
 
 const UUID = '5f5f3b1a-9f2c-4b7e-8c10-2a6d4e0b71c3';
@@ -60,6 +60,38 @@ describe('intelState classification', () => {
     expect(intelState({ provider: 'otx', reputation: -1, pulse_count: 5 })).toBe('hit');
     expect(intelState({ provider: 'otx', reputation: 0, pulse_count: 3 })).toBe('hit');
     expect(intelState({ provider: 'otx', reputation: -2, pulse_count: 0 })).toBe('hit');
+  });
+});
+
+describe('signalStatus wording', () => {
+  it('keeps not-checked, neutral, capped and capped-to-zero failures apart', () => {
+    expect(signalStatus({ evaluated: false, contribution: 0, severity: 'none' })).toEqual({
+      key: 'not-checked',
+      label: 'Not checked — evidence missing',
+      points: '0 points — not checked',
+    });
+    expect(signalStatus({ evaluated: true, contribution: 20, severity: 'high' })).toEqual({
+      key: 'counted',
+      label: 'Counted in the score',
+      points: '20 points',
+    });
+    expect(signalStatus({ evaluated: true, contribution: -15, severity: 'none' })).toEqual({
+      key: 'benign',
+      label: 'Checked — benign',
+      points: '-15 points',
+    });
+    // A passing verified auth result: evaluated, zero weight, severity none.
+    expect(signalStatus({ evaluated: true, contribution: 0, severity: 'none' })).toEqual({
+      key: 'neutral',
+      label: 'Checked — neutral',
+      points: '0 points',
+    });
+    // A failed auth method the 30-point cap reduced to zero keeps its severity.
+    expect(signalStatus({ evaluated: true, contribution: 0, severity: 'medium' })).toEqual({
+      key: 'capped',
+      label: 'Checked — cap reached',
+      points: '0 points',
+    });
   });
 });
 
@@ -441,11 +473,41 @@ describe('Phase 4.2 detailed report sections', () => {
     render(<DetectionFindingsSection bundle={bundle} />);
 
     expect(screen.getByText('Counted in the score')).toBeTruthy();
-    expect(screen.getByText('Not counted')).toBeTruthy();
+    expect(screen.getByText('Not checked — evidence missing')).toBeTruthy();
     expect(screen.getByText('5 points')).toBeTruthy();
-    expect(screen.getByText('0 points — not counted')).toBeTruthy();
+    expect(screen.getByText('0 points — not checked')).toBeTruthy();
+    expect(screen.queryByText('Not counted')).toBeNull();
     expect(screen.getByText('Date header missing or unreadable')).toBeTruthy();
     expect(screen.queryByText(/phishing detected/i)).toBeNull();
+  });
+
+  it('labels neutral, capped and benign findings without calling them counted or missing', () => {
+    const bundle = bundleFixture({
+      report: reportFixture({
+        signals: [
+          // Verified auth that passed: checked, neutral, no points.
+          { id: 'auth_results_verified', severity: 'none', contribution: 0, reason: 'Auth passed.', evaluated: true, category: 'authentication' },
+          // DKIM failed, but the 30-point cap had already been reached.
+          { id: 'dkim_fail', severity: 'medium', contribution: 0, reason: 'Cap reached.', evaluated: true, category: 'authentication' },
+          { id: 'benign_domain_whitelisted', severity: 'none', contribution: -20, reason: 'Whitelisted.', evaluated: true, category: 'benign' },
+        ],
+      }),
+    });
+    render(<DetectionFindingsSection bundle={bundle} />);
+
+    expect(screen.getByText('Checked — neutral')).toBeTruthy();
+    expect(screen.getByText('Checked — cap reached')).toBeTruthy();
+    expect(screen.getByText('Checked — benign')).toBeTruthy();
+    expect(screen.getAllByText('0 points')).toHaveLength(2);
+    expect(screen.getByText('-20 points')).toBeTruthy();
+    // None of these was unevaluated, so none reads as evidence missing.
+    expect(screen.queryByText('Not checked — evidence missing')).toBeNull();
+    // Only rows that moved the score get the counted highlight.
+    const status = (label: string) => screen.getByText(label).className;
+    expect(status('Checked — neutral')).toContain('is-skipped');
+    expect(status('Checked — cap reached')).toContain('is-skipped');
+    expect(status('Checked — benign')).toContain('is-counted');
+    expect(screen.getByText(/Only findings marked as counted change the score/)).toBeTruthy();
   });
 
   it('filters findings by category chips', () => {

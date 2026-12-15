@@ -56,7 +56,32 @@ for _name, _path in (
         FONT_MONO = _name
 
 NA = "Not available"
-NOT_EVALUATED = "Not evaluated"
+
+
+def signal_status(signal: object) -> tuple[str, str]:
+    """Status and points label for one finding, shared by both PDF tables.
+
+    ``evaluated`` alone does not separate a neutral pass from a failed
+    authentication method that the 30-point cap reduced to zero: both are
+    evaluated with contribution 0. The zero-weight marker keeps severity
+    ``none`` while a capped failure keeps high/medium, so severity separates
+    them without reading the free-text reason. Mirrored by ``signalStatus`` in
+    the web report; keep the two wordings in step.
+    """
+    evaluated = bool(getattr(signal, "evaluated", False))
+    contribution = int(getattr(signal, "contribution", 0) or 0)
+    severity = getattr(signal, "severity", "none")
+    if not evaluated:
+        return ("Not checked — evidence missing", "0 points — not checked")
+    if contribution > 0:
+        return ("Counted in the score", f"{contribution} points")
+    if contribution < 0:
+        return ("Checked — benign", f"{contribution} points")
+    if severity == "none":
+        return ("Checked — neutral", "0 points")
+    return ("Checked — cap reached", "0 points")
+
+
 NARRATIVE_FALLBACK = (
     "AI-generated narrative is currently unavailable. The deterministic "
     "investigation results are still available."
@@ -438,8 +463,8 @@ def render_report_pdf(snapshot: ReportExportSnapshot) -> bytes:
                 [
                     s.id,
                     s.severity,
-                    "Evaluated" if s.evaluated else NOT_EVALUATED,
-                    f"{s.contribution} points" if s.evaluated else "0 points (not evaluated)",
+                    signal_status(s)[0],
+                    signal_status(s)[1],
                 ]
                 for s in snapshot.analysis.signals
             ],
@@ -705,8 +730,8 @@ def render_report_pdf(snapshot: ReportExportSnapshot) -> bytes:
                 [
                     s.id,
                     s.severity,
-                    "Evaluated" if s.evaluated else NOT_EVALUATED,
-                    f"{s.contribution} points" if s.evaluated else "0 points (not evaluated)",
+                    signal_status(s)[0],
+                    signal_status(s)[1],
                     s.reason,
                 ]
                 for s in snapshot.analysis.signals

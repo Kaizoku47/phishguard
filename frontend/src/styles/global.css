@@ -1659,7 +1659,7 @@ button.close-nav {
 .data-table--findings .col-finding { width: 27%; }
 .data-table--findings .col-severity { width: 10%; }
 .data-table--findings .col-status { width: 14%; }
-/* 13% keeps "0 points — not counted" from spilling into the next column. */
+/* 13% keeps "0 points — not checked" from spilling into the next column. */
 .data-table--findings .col-points { width: 13%; }
 
 .data-table td.is-numeric,

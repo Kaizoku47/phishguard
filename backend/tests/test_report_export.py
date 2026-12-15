@@ -20,7 +20,7 @@ from app.core.config import Settings
 from app.core.exceptions import AnalysisNotPerformedError, EvidenceStorageError, NotFoundError
 from app.main import create_app
 from app.services.report import snapshot as snapshot_module
-from app.services.report.pdf import render_report_pdf
+from app.services.report.pdf import render_report_pdf, signal_status
 from app.services.report.snapshot import (
     ExportAnalysis,
     ExportAttachment,
@@ -324,6 +324,34 @@ def test_pdf_handles_long_url_unicode_and_many_rows() -> None:
     data = render_report_pdf(snapshot)
     assert data.startswith(b"%PDF-")
     assert len(data) > 15000
+
+
+def test_signal_status_keeps_the_four_states_apart() -> None:
+    def signal(**overrides: Any) -> SimpleNamespace:
+        values: dict[str, Any] = {
+            "evaluated": True,
+            "contribution": 0,
+            "severity": "none",
+        }
+        values.update(overrides)
+        return SimpleNamespace(**values)
+
+    assert signal_status(signal(evaluated=False)) == (
+        "Not checked — evidence missing",
+        "0 points — not checked",
+    )
+    assert signal_status(signal(contribution=20, severity="high")) == (
+        "Counted in the score",
+        "20 points",
+    )
+    assert signal_status(signal(contribution=-15, severity="none")) == (
+        "Checked — benign",
+        "-15 points",
+    )
+    # Verified auth that passed: evaluated, zero weight, severity none.
+    assert signal_status(signal()) == ("Checked — neutral", "0 points")
+    # A failed auth method the 30-point cap reduced to zero keeps its severity.
+    assert signal_status(signal(severity="medium")) == ("Checked — cap reached", "0 points")
 
 
 def test_pdf_renders_multiple_pages() -> None:
