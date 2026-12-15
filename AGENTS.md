@@ -11,6 +11,13 @@ message as evidence, parses it safely, scores it with a **deterministic** engine
 and explains the result in plain language. An optional AI narrative is
 supplementary and can never change the verdict.
 
+PHISHGUARD is a **local, single-user tool**. It runs on the operator's machine,
+the API binds to `127.0.0.1`, and there is no login or tenant model. Hosting is
+not planned: the code is deployable, but a hosted deployment is a separate
+decision with its own security review. Do not add hosting features (TLS
+termination, reverse-proxy support, accounts, multi-tenancy) unless the owner
+asks for them.
+
 Two ways a message gets in:
 
 1. **Upload** — a browser uploads one raw `.eml` file.
@@ -113,7 +120,7 @@ npx vitest run
 VITE_API_BASE_URL=https://phishguard.example.invalid npm run build
 ```
 
-Current baseline: backend **823 passed**, frontend **209 passed**.
+Current baseline: backend **832 passed**, frontend **221 passed**.
 
 Node **20.19+ is required** (Vite 7, Vitest 5). A system Node 18 fails `vitest`,
 `npm run build` and `test_ci_frontend_guard.py` with a `crypto.hash` error or

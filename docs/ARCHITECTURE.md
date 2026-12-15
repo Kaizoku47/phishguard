@@ -291,7 +291,7 @@ This section records the implemented state without changing the historical text 
 | Deterministic result | Explicit signals with severities and reasons; contributions from unevaluated signals are zero; missing evidence is visible. The score, band, signals, missing evidence and engine version are persisted and authoritative. |
 | Intelligence | Fixed outbound host allow-list, HTTPS, validated DNS answers, connection to a pinned address, TLS hostname verification, redirects refused, bounded responses and cached lookups. Failures appear as missing intelligence; they never alter the score. |
 | AI agent | Seven fixed read-only tools, strict argument validation, step and call budgets, bounded responses. It writes only narrative columns and cannot change the deterministic result. Provider failure leaves the report valid. |
-| Frontend | React/TypeScript/Vite with plain CSS, no login or token state, self-hosted OFL fonts, explicit HTTPS API URL in production, and report-only CSP. Not yet delivered through Git (finding F-02). |
+| Frontend | React/TypeScript/Vite with plain CSS, no login or token state, self-hosted OFL fonts, explicit HTTPS API URL in production, and report-only CSP. Tracked in Git; finding F-02 closed 2026-12-08. |
 | API access | No application login or bearer token. A central guard validates Host against explicit loopback authorities and the configured backend port, and validates browser Origin for state-changing methods against the CORS allow-list. Requests without Origin remain supported for local non-browser clients. CORS still requires explicit origins and never uses a wildcard. |
 
 Implementation details that remain below the architecture's level of specification:
@@ -889,3 +889,90 @@ parse; private-address refusal without a request; a reply about another address
 discarded; geo recorded in the collection; a failed geo lookup recorded as
 missing. `ReportSections.test.tsx`: the registrable-domain key is found from a
 subdomain sender, and a redacted registrant reads as redaction.
+
+## 24. Dated change record — 2026-12-15: the product scope is local-only
+
+**Decision.** PHISHGUARD is a local, single-user tool. The supported deployment
+is one operator on one machine: uvicorn on `127.0.0.1`, the built frontend on the
+same host, and PostgreSQL as a local service. Hosting is not planned.
+
+**Why this needs a record.** Several sections read as if a hosted production
+system were the target. §8 says the production topology is deliberately
+undecided, §10 lists production hosting as out of scope "for the first release",
+and DEVELOPMENT §12 is titled "Production configuration and deployment
+readiness". A reader could conclude that hosting is the next milestone. It is
+not: the owner's decision is that the local model is the product, not a first
+step toward a hosted one.
+
+**How to read the older sections now.** Read "production" in §8, §10 and
+DEVELOPMENT §12 as "a build or a local run", not as a hosting plan. The local
+stack is the delivered topology, and the container step in the roadmap means the
+local PostgreSQL service, not an application image.
+
+**What does not change.** The controls that keep a local install safe stay
+exactly as they are, and none of them is a hosting feature:
+
+- the loopback Host and Origin guard (§14), which stops DNS-rebinding and
+  cross-origin state changes against a local API with no login;
+- HTTPS plus certificate pinning on every outbound request (SECURITY §5), which
+  protects the operator's machine from a hostile network;
+- the frontend build requiring a validated HTTPS `VITE_API_BASE_URL`, which is a
+  build constraint, not a deployment plan;
+- no login, no tenant model, no bearer token (SECURITY §1).
+
+**Consequences.** No application container image is shipped;
+`docker-compose.yml` provides only the local PostgreSQL service. No TLS
+termination, HSTS, reverse proxy or multi-user support is planned. A hosted
+deployment would be a new decision: it would need authentication, per-user
+isolation, TLS at the edge, and a review of every control above.
+
+**Tests.** None: documentation only.
+
+## 25. Dated change record — 2026-12-15: human analyst verdict
+
+**Gap.** The report said honestly "This is automated analysis, not a human
+analyst conclusion", and stopped there. That left no place to record the one
+question an analyst actually answers: is this phishing? Without that, a
+reviewed message and an unreviewed one looked the same.
+
+**Decision.** Add one human field, `analyst_verdict`, with three values:
+`malicious`, `safe`, `needs_review`. It is set by a person through
+`PUT /api/v1/emails/{id}/verdict`, stored on `email_evidence`, and shown as
+"Analyst verdict" beside the automated risk score in the web report, in the
+PDF (first page and section 9), and in the report API response. `null` clears
+it. An unknown value is refused with 422; a deleted or unknown evidence id is
+404.
+
+**Why on `email_evidence`, not `analysis_results`.** A re-analysis replaces the
+analysis row. A human decision must survive that and belongs to the evidence
+itself. The report endpoint and the PDF snapshot read the column; nothing in
+`analysis/` reads it.
+
+**Never an input to the score.** The deterministic engine still hashes and
+scores the same bytes the same way. `analysis_results` is not touched by the
+verdict endpoint, and the agent narrative does not receive the verdict, so
+neither the score nor the AI text can change through human input.
+`test_setting_a_verdict_leaves_the_deterministic_result_unchanged` pins score,
+band, signals, intelligence and engine version before and after set, change and
+clear.
+
+**Audit.** Each set or clear writes one `analyst_verdict_set` event in
+`audit_events`, linked to the evidence row, with `detail = {"verdict": value}`
+and `actor = "operator"`. Message content is never copied into the trail.
+
+**Wording.** With no verdict the old note stays: automated analysis, not a
+human conclusion. With a verdict, the web report and PDF say the score and
+findings are automated while the verdict is a recorded human decision that does
+not change the score. "Not set" is its own state and never reads as "safe".
+
+**Migration.** `0004_analyst_verdict` adds the two nullable columns and two
+check constraints (allowed values; verdict and timestamp set together).
+
+**Boundary kept.** Gap 8 (AI narrative) is unchanged: the narrative stays
+fenced behind `narrative_status` and still cannot move the score.
+
+**Tests.** `backend/tests/integration/test_analyst_verdict.py` (score unchanged,
+audit events, refused value, unknown id), `test_report_export.py` (snapshot
+fields, PDF label and note), `test_models.py` (columns, constraints),
+`ReportSections.test.tsx` (label and note), `FullReportPage.test.tsx` (control,
+PUT call, clear, error).

@@ -1659,7 +1659,7 @@ button.close-nav {
 .data-table--findings .col-finding { width: 27%; }
 .data-table--findings .col-severity { width: 10%; }
 .data-table--findings .col-status { width: 14%; }
-/* 13% keeps "0 points — not counted" from spilling into the next column. */
+/* 13% keeps "0 points — not checked" from spilling into the next column. */
 .data-table--findings .col-points { width: 13%; }
 
 .data-table td.is-numeric,
@@ -1764,6 +1764,18 @@ button.close-nav {
   font-size: var(--text-2xs);
   font-style: italic;
   opacity: 0.85;
+}
+
+/* A zero-pulse record is evidence, but weak evidence; say so in one word. */
+.intel-weak {
+  padding: 0 6px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-pill);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  font-style: normal;
+  letter-spacing: var(--tracking-wide);
+  text-transform: uppercase;
 }
 
 .severity-badge {
@@ -2479,6 +2491,49 @@ button.close-nav {
 .report-overview__scoreline .risk-score {
   font-size: var(--text-4xl);
   line-height: 1;
+}
+
+/* Human analyst verdict: a clearly separate control beside the automated
+   score, so no reader mistakes it for part of the engine's output. */
+.analyst-verdict {
+  display: grid;
+  justify-items: end;
+  gap: var(--space-1);
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border-faint);
+  max-width: 22rem;
+}
+
+.analyst-verdict__current {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.analyst-verdict__current--unset {
+  color: var(--text-muted);
+}
+
+.analyst-verdict__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-1);
+}
+
+.analyst-verdict__option.is-selected {
+  border-color: var(--accent, #0e7490);
+  font-weight: 600;
+}
+
+.analyst-verdict__note {
+  margin: 0;
+  text-align: right;
+}
+
+.analyst-verdict__error {
+  margin: 0;
+  color: var(--danger, #b91c1c);
 }
 
 .report-overview__grid {

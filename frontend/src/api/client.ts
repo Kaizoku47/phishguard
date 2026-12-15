@@ -1,4 +1,6 @@
 import type {
+  AnalystVerdict,
+  AnalystVerdictResponse,
   AttachmentList,
   EmailListResponse,
   EmailStatus,
@@ -100,11 +102,16 @@ function endpoint(path: string, uuid: string): string {
   return `/api/v1/emails/${encodeURIComponent(uuid)}${path}`;
 }
 
-async function postJson<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
+async function sendJson<T>(
+  method: 'POST' | 'PUT',
+  path: string,
+  body: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
   let response: Response;
   try {
     response = await fetch(`${API_BASE}${path}`, {
-      method: 'POST',
+      method,
       headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
       credentials: 'omit',
       body: JSON.stringify(body),
@@ -126,6 +133,20 @@ async function postJson<T>(path: string, body: unknown, signal?: AbortSignal): P
     );
   }
   return payload as T;
+}
+
+function postJson<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
+  return sendJson<T>('POST', path, body, signal);
+}
+
+export function setAnalystVerdict(
+  uuid: string,
+  verdict: AnalystVerdict | null,
+  signal?: AbortSignal,
+): Promise<AnalystVerdictResponse> {
+  // The verdict is a human decision on the evidence row. The backend never
+  // passes it to the scoring engine, so the automated score stays the same.
+  return sendJson<AnalystVerdictResponse>('PUT', endpoint('/verdict', uuid), { verdict }, signal);
 }
 
 export function fetchMailboxStatus(signal?: AbortSignal): Promise<MailboxStatus> {

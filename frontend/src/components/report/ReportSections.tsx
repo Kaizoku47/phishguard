@@ -3,18 +3,23 @@ import { useState } from 'react';
 import type { InvestigationBundle, Signal } from '../../api/types';
 import { formatBytes, formatTimestamp } from '../../utils/format';
 import {
+  analystVerdictLabel,
   authenticationMissing,
   byDomain,
   defang,
   display,
   fileExtension,
   headerValues,
+  intelState,
   NA,
+  NO_COMMUNITY_DATA,
   NO_RESULT,
-  NOT_CHECKED,
   providerState,
   senderDomain,
+  signalStatus,
   signalTitle,
+  WEAK_EVIDENCE,
+  type IntelEntry,
 } from './report-utils';
 
 function SectionShell({
@@ -55,6 +60,31 @@ function Field({ label, value, code = false }: { label: string; value: ReactNode
 
 function EmptyLine({ children }: { children: ReactNode }) {
   return <p className="panel-empty">{children}</p>;
+}
+
+/**
+ * One state for a reputation entry the provider has no pulses for.
+ *
+ * A zero is not a clean result and not a score input; it reads as its own
+ * state, with a weak-evidence note, in every place a reputation is shown.
+ */
+function NoCommunityData() {
+  return (
+    <span className="intel-empty">
+      <span className="intel-empty-title">{NO_COMMUNITY_DATA}</span>
+      <span className="intel-empty-detail">
+        <span className="intel-weak">{WEAK_EVIDENCE}</span> — no provider pulses for this indicator. It adds 0 points to the score.
+      </span>
+    </span>
+  );
+}
+
+function HitDetail({ entry }: { entry: IntelEntry }) {
+  return (
+    <span className="intel-detail">
+      reputation {entry.reputation ?? NA} · pulses {entry.pulse_count ?? NA}
+    </span>
+  );
 }
 
 const AUTH_VERIFIED_SIGNALS = new Set(['auth_results_verified', 'dmarc_fail', 'spf_fail', 'dkim_fail']);
@@ -175,8 +205,14 @@ export function SenderDomainSection({ bundle }: { bundle: InvestigationBundle })
         {domainEntry ? (
           <dl className="report-field-grid">
             <Field label="Provider" value={display(domainEntry.provider)} />
-            <Field label="Reputation" value={domainEntry.reputation ?? NA} />
-            <Field label="Pulse count" value={domainEntry.pulse_count ?? 'No value returned'} />
+            {intelState(domainEntry) === 'no-data' ? (
+              <Field label="Community data" value={<NoCommunityData />} />
+            ) : (
+              <>
+                <Field label="Reputation" value={domainEntry.reputation ?? NA} />
+                <Field label="Pulse count" value={domainEntry.pulse_count ?? 'No value returned'} />
+              </>
+            )}
           </dl>
         ) : (
           <EmptyLine>{`No reputation result was returned for ${domain}. This is not a verdict.`}</EmptyLine>
@@ -311,7 +347,7 @@ export function SenderDomainSection({ bundle }: { bundle: InvestigationBundle })
           <EmptyLine>No sender or domain signals were returned. No verdict is inferred.</EmptyLine>
         ) : (
           <ul className="report-signal-list">
-            {related.map((signal, index) => <li key={`${signal.id}-${index}`}>{`${signalTitle(signal.id)} · ${signal.severity} · ${signal.evaluated ? `${signal.contribution} points` : 'not counted'}`}</li>)}
+            {related.map((signal, index) => <li key={`${signal.id}-${index}`}>{`${signalTitle(signal.id)} · ${signal.severity} · ${signalStatus(signal).points}`}</li>)}
           </ul>
         )}
       </div>
@@ -381,13 +417,15 @@ export function UrlAnalysisSection({ bundle }: { bundle: InvestigationBundle }) 
                     </td>
                     <td><code className="url-host">{host}</code></td>
                     <td>
-                      {entry ? (
-                        <span className="intel-result">
-                          <span className="intel-provider">{display(entry.provider)}</span>
-                          <span className="intel-detail">
-                            reputation {entry.reputation ?? NA} · pulses {entry.pulse_count ?? NA}
+                      {entry && intelState(entry) !== 'absent' ? (
+                        intelState(entry) === 'no-data' ? (
+                          <NoCommunityData />
+                        ) : (
+                          <span className="intel-result">
+                            <span className="intel-provider">{display(entry.provider)}</span>
+                            <HitDetail entry={entry} />
                           </span>
-                        </span>
+                        )
                       ) : (
                         <span className="intel-empty">
                           <span className="intel-empty-title">{NO_RESULT}</span>
@@ -411,7 +449,7 @@ export function UrlAnalysisSection({ bundle }: { bundle: InvestigationBundle }) 
           <EmptyLine>No URL-related deterministic signals were returned.</EmptyLine>
         ) : (
           <ul className="report-signal-list">
-            {urlSignals.map((signal, index) => <li key={`${signal.id}-${index}`}>{`${signalTitle(signal.id)} · ${signal.severity} · ${signal.evaluated ? `${signal.contribution} points` : NOT_CHECKED}`}</li>)}
+            {urlSignals.map((signal, index) => <li key={`${signal.id}-${index}`}>{`${signalTitle(signal.id)} · ${signal.severity} · ${signalStatus(signal).points}`}</li>)}
           </ul>
         )}
       </div>
@@ -455,7 +493,13 @@ export function AttachmentAnalysisSection({ bundle }: { bundle: InvestigationBun
                     <td>{formatBytes(item.size_bytes)}</td>
                     <td>{item.sha256 ? <code>{item.sha256}</code> : 'Digest unavailable — decoding failed'}</td>
                     <td>{item.decode_ok ? 'Yes' : 'No'}</td>
-                    <td>{entry ? `${display(entry.provider)} · reputation ${entry.reputation ?? NA} · pulses ${entry.pulse_count ?? NA}` : `${NO_RESULT} — not a malware verdict`}</td>
+                    <td>
+                      {!entry
+                        ? `${NO_RESULT} — not a malware verdict`
+                        : intelState(entry) === 'no-data'
+                          ? <NoCommunityData />
+                          : `${display(entry.provider)} · reputation ${entry.reputation ?? NA} · pulses ${entry.pulse_count ?? NA}`}
+                    </td>
                   </tr>
                 );
               })}
@@ -470,7 +514,7 @@ export function AttachmentAnalysisSection({ bundle }: { bundle: InvestigationBun
           <EmptyLine>No attachment-related deterministic signals were returned.</EmptyLine>
         ) : (
           <ul className="report-signal-list">
-            {related.map((signal, index) => <li key={`${signal.id}-${index}`}>{`${signalTitle(signal.id)} · ${signal.severity} · ${signal.evaluated ? `${signal.contribution} points` : NOT_CHECKED}`}</li>)}
+            {related.map((signal, index) => <li key={`${signal.id}-${index}`}>{`${signalTitle(signal.id)} · ${signal.severity} · ${signalStatus(signal).points}`}</li>)}
           </ul>
         )}
       </div>
@@ -522,8 +566,14 @@ export function ThreatIntelligenceSection({ bundle }: { bundle: InvestigationBun
                 <tr key={indicator}>
                   <td><code>{indicator}</code></td>
                   <td>{display(entry.provider)}</td>
-                  <td>{value(entry.reputation)}</td>
-                  <td>{value(entry.pulse_count)}</td>
+                  {intelState(entry) === 'no-data' ? (
+                    <td colSpan={2}><NoCommunityData /></td>
+                  ) : (
+                    <>
+                      <td>{value(entry.reputation)}</td>
+                      <td>{value(entry.pulse_count)}</td>
+                    </>
+                  )}
                 </tr>
               ))}
             </tbody>
@@ -587,7 +637,7 @@ export function DetectionFindingsSection({ bundle }: { bundle: InvestigationBund
       id="report-section-findings"
       title="Detection Findings"
       description="Findings the deterministic engine recorded for this message."
-      note="Only counted findings change the score. A finding marked as not counted means the evidence could not be established, which is neither proof of guilt nor of safety. Severity and point values are exactly what the backend recorded."
+      note="Only findings marked as counted change the score. A finding marked not checked means the evidence could not be established, which is neither proof of guilt nor of safety. A neutral or cap-reached finding was checked and added no points. Severity and point values are exactly what the backend recorded."
     >
       {signals.length === 0 ? (
         <EmptyLine>No deterministic signals were returned. The score is still authoritative for the stored evidence.</EmptyLine>
@@ -638,31 +688,37 @@ export function DetectionFindingsSection({ bundle }: { bundle: InvestigationBund
                 </tr>
               </thead>
               <tbody>
-                {visible.map((signal, index) => (
-                  <tr key={`${signal.id}-${index}`}>
-                    <td>
-                      <span className="finding-name">{signalTitle(signal.id)}</span>
-                      <code className="finding-id">
-                        {signal.id}
-                        {signal.category ? ` · ${signal.category}` : ""}
-                      </code>
-                    </td>
-                    <td>
-                      <span className={`severity-badge severity-badge--${signal.severity}`}>
-                        {display(signal.severity)}
-                      </span>
-                    </td>
-                    <td>
-                      <span className={signal.evaluated ? 'finding-status is-counted' : 'finding-status is-skipped'}>
-                        {signal.evaluated ? 'Counted in the score' : NOT_CHECKED}
-                      </span>
-                    </td>
-                    <td className="is-numeric">
-                      {signal.evaluated ? `${signal.contribution} points` : '0 points — not counted'}
-                    </td>
-                    <td className="finding-reason">{display(signal.reason)}</td>
-                  </tr>
-                ))}
+                {visible.map((signal, index) => {
+                  const status = signalStatus(signal);
+                  // Only a finding that moved the score gets the "counted"
+                  // highlight; neutral, capped and not-checked rows stay quiet.
+                  const countedInScore = status.key === 'counted' || status.key === 'benign';
+                  return (
+                    <tr key={`${signal.id}-${index}`}>
+                      <td>
+                        <span className="finding-name">{signalTitle(signal.id)}</span>
+                        <code className="finding-id">
+                          {signal.id}
+                          {signal.category ? ` · ${signal.category}` : ""}
+                        </code>
+                      </td>
+                      <td>
+                        <span className={`severity-badge severity-badge--${signal.severity}`}>
+                          {display(signal.severity)}
+                        </span>
+                      </td>
+                      <td>
+                        <span className={countedInScore ? 'finding-status is-counted' : 'finding-status is-skipped'}>
+                          {status.label}
+                        </span>
+                      </td>
+                      <td className="is-numeric">
+                        {status.points}
+                      </td>
+                      <td className="finding-reason">{display(signal.reason)}</td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -685,6 +741,13 @@ export function FinalAssessmentSection({ bundle }: { bundle: InvestigationBundle
   const attachmentCount = Array.isArray(attachments.items) ? attachments.items.length : 0;
   const missingAuth = authenticationMissing(report.missing_evidence);
   const providerFailures = Array.isArray(intelligence.missing) ? intelligence.missing.length : 0;
+  const analystVerdict = report.analyst_verdict ?? null;
+  // Keep the honesty note accurate: without a human verdict the report is
+  // automated only; with one, the human decision is named and stays separate
+  // from the automated score.
+  const note = analystVerdict
+    ? `The risk score and findings are automated analysis. The analyst verdict (${analystVerdictLabel(analystVerdict).toLowerCase()}) is a recorded human decision. It is kept separate and does not change the score.`
+    : 'This is automated analysis, not a human analyst conclusion. No definitive phishing or malware verdict is issued by the backend.';
   const narrative =
     report.narrative_status === 'available' && report.narrative
       ? report.narrative
@@ -699,11 +762,19 @@ export function FinalAssessmentSection({ bundle }: { bundle: InvestigationBundle
       id="report-section-final"
       title="Final Assessment & Analyst Recommendations"
       description="Summary grounded only in stored deterministic results."
-      note="This is automated analysis, not a human analyst conclusion. No definitive phishing or malware verdict is issued by the backend."
+      note={note}
     >
       <dl className="report-field-grid">
         <Field label="Overall risk score" value={`${report.score} / 100`} />
         <Field label="Risk band" value={`${report.risk_band} risk band`} />
+        <Field
+          label="Analyst verdict"
+          value={
+            analystVerdict
+              ? `${analystVerdictLabel(analystVerdict)} (human decision)`
+              : 'Not set'
+          }
+        />
         <Field label="Evaluated signals" value={String(evaluated.length)} />
         <Field label="Extracted URLs" value={String(urlCount)} />
         <Field label="Attachments" value={String(attachmentCount)} />

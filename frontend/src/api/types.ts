@@ -65,6 +65,14 @@ export interface Intelligence {
   missing: MissingEvidence[];
 }
 
+export type AnalystVerdict = 'malicious' | 'safe' | 'needs_review';
+
+export interface AnalystVerdictResponse {
+  email_id: string;
+  analyst_verdict: AnalystVerdict | null;
+  analyst_verdict_at: string | null;
+}
+
 export interface Report {
   email_id: string;
   score: number;
@@ -76,6 +84,9 @@ export interface Report {
   narrative_status: string;
   narrative_reason: string | null;
   narrative_reason_text?: string | null;
+  /** Human decision stored beside the score; never an input to it. */
+  analyst_verdict?: AnalystVerdict | null;
+  analyst_verdict_at?: string | null;
   engine_version: string;
   created_at: string;
 }

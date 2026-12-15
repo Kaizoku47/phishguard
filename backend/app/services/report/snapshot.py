@@ -106,6 +106,9 @@ class ExportEvidence(BaseModel):
     parser_version: str | None = None
     defect_count: int | None = None
     failure_reason: str | None = None
+    # Human decision, displayed beside the automated score and kept out of it.
+    analyst_verdict: str | None = None
+    analyst_verdict_at: str | None = None
 
 
 class ExportIntegrity(BaseModel):
@@ -388,6 +391,8 @@ async def assemble_report_snapshot(
             parser_version=evidence.parser_version,
             defect_count=evidence.defect_count,
             failure_reason=evidence.failure_reason,
+            analyst_verdict=evidence.analyst_verdict,
+            analyst_verdict_at=_iso(evidence.analyst_verdict_at),
         )
         export_analysis = _analysis_snapshot(analysis)
         export_metadata = _metadata_snapshot(parsed)
