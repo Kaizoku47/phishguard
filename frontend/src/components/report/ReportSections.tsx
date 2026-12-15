@@ -3,6 +3,7 @@ import { useState } from 'react';
 import type { InvestigationBundle, Signal } from '../../api/types';
 import { formatBytes, formatTimestamp } from '../../utils/format';
 import {
+  analystVerdictLabel,
   authenticationMissing,
   byDomain,
   defang,
@@ -740,6 +741,13 @@ export function FinalAssessmentSection({ bundle }: { bundle: InvestigationBundle
   const attachmentCount = Array.isArray(attachments.items) ? attachments.items.length : 0;
   const missingAuth = authenticationMissing(report.missing_evidence);
   const providerFailures = Array.isArray(intelligence.missing) ? intelligence.missing.length : 0;
+  const analystVerdict = report.analyst_verdict ?? null;
+  // Keep the honesty note accurate: without a human verdict the report is
+  // automated only; with one, the human decision is named and stays separate
+  // from the automated score.
+  const note = analystVerdict
+    ? `The risk score and findings are automated analysis. The analyst verdict (${analystVerdictLabel(analystVerdict).toLowerCase()}) is a recorded human decision. It is kept separate and does not change the score.`
+    : 'This is automated analysis, not a human analyst conclusion. No definitive phishing or malware verdict is issued by the backend.';
   const narrative =
     report.narrative_status === 'available' && report.narrative
       ? report.narrative
@@ -754,11 +762,19 @@ export function FinalAssessmentSection({ bundle }: { bundle: InvestigationBundle
       id="report-section-final"
       title="Final Assessment & Analyst Recommendations"
       description="Summary grounded only in stored deterministic results."
-      note="This is automated analysis, not a human analyst conclusion. No definitive phishing or malware verdict is issued by the backend."
+      note={note}
     >
       <dl className="report-field-grid">
         <Field label="Overall risk score" value={`${report.score} / 100`} />
         <Field label="Risk band" value={`${report.risk_band} risk band`} />
+        <Field
+          label="Analyst verdict"
+          value={
+            analystVerdict
+              ? `${analystVerdictLabel(analystVerdict)} (human decision)`
+              : 'Not set'
+          }
+        />
         <Field label="Evaluated signals" value={String(evaluated.length)} />
         <Field label="Extracted URLs" value={String(urlCount)} />
         <Field label="Attachments" value={String(attachmentCount)} />

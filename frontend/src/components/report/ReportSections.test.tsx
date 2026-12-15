@@ -10,7 +10,7 @@ import {
   UrlAnalysisSection,
 } from './ReportSections';
 import EvidenceIntegritySection from './EvidenceIntegritySection';
-import { intelState, signalStatus } from './report-utils';
+import { analystVerdictLabel, intelState, signalStatus } from './report-utils';
 import type { InvestigationBundle, Report } from '../../api/types';
 
 const UUID = '5f5f3b1a-9f2c-4b7e-8c10-2a6d4e0b71c3';
@@ -570,6 +570,28 @@ describe('Phase 4.2 detailed report sections', () => {
     expect(screen.getByText(/Verify SPF, DKIM and DMARC at the real receiving mail gateway/)).toBeTruthy();
     expect(screen.getByText(/AI-generated narrative is currently unavailable/)).toBeTruthy();
     expect(screen.queryByText(/definitively phishing/i)).toBeNull();
+  });
+
+  it('names the analyst verdict as a human decision and keeps it apart from the score', () => {
+    expect(analystVerdictLabel(null)).toBe('Not set');
+    expect(analystVerdictLabel(undefined)).toBe('Not set');
+    expect(analystVerdictLabel('malicious')).toBe('Malicious');
+    expect(analystVerdictLabel('safe')).toBe('Safe');
+    expect(analystVerdictLabel('needs_review')).toBe('Needs review');
+
+    const bundle = bundleFixture({
+      report: reportFixture({ score: 45, risk_band: 'medium', analyst_verdict: 'malicious' }),
+    });
+    render(<FinalAssessmentSection bundle={bundle} />);
+    expect(screen.getByText('Malicious (human decision)')).toBeTruthy();
+    expect(screen.getByText(/recorded human decision/)).toBeTruthy();
+    expect(screen.queryByText(/not a human analyst conclusion/)).toBeNull();
+  });
+
+  it('keeps the automated-only note when no analyst verdict is set', () => {
+    render(<FinalAssessmentSection bundle={bundleFixture()} />);
+    expect(screen.getByText('Not set')).toBeTruthy();
+    expect(screen.getByText(/not a human analyst conclusion/)).toBeTruthy();
   });
 
   it('renders integrity verified status from the existing endpoint', async () => {

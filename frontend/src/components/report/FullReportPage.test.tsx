@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import FullReportPage, { InvestigationOverview } from './FullReportPage';
 import type { InvestigationBundle, Report } from '../../api/types';
@@ -300,6 +300,100 @@ describe('Phase 4.1 Full Investigation Report page', () => {
     await waitFor(() => expect(screen.getByText('Verification failed')).toBeTruthy());
     expect(screen.getAllByText('a'.repeat(64)).length).toBeGreaterThan(0);
     expect(screen.queryByText('Verified')).toBeNull();
+  });
+
+  it('renders the analyst verdict control beside the automated score', () => {
+    renderPage(loaded(bundleFixture()));
+    const control = screen.getByRole('group', { name: 'Analyst verdict' });
+    expect(within(control).getByText('Not set')).toBeTruthy();
+    expect(within(control).getByRole('button', { name: 'Malicious' })).toBeTruthy();
+    expect(within(control).getByRole('button', { name: 'Safe' })).toBeTruthy();
+    expect(within(control).getByRole('button', { name: 'Needs review' })).toBeTruthy();
+    expect(within(control).queryByRole('button', { name: 'Clear' })).toBeNull();
+    expect(within(control).getByText(/never changes the automated score/)).toBeTruthy();
+  });
+
+  it('saves a chosen verdict through PUT and asks the caller to reload', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/verdict')) {
+        expect(init?.method).toBe('PUT');
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ email_id: UUID, analyst_verdict: 'malicious', analyst_verdict_at: '2026-12-15T08:00:00Z' }),
+        };
+      }
+      if (url.includes('/integrity')) {
+        return { ok: true, status: 200, json: async () => ({ evidence_present: true, verified: true }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ id: UUID, status: 'parsed', size_bytes: 856, sha256: 'a'.repeat(64), received_at: null }) };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const onVerdictSaved = vi.fn();
+    renderPage(loaded(bundleFixture()), { onVerdictSaved });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Malicious' }));
+    await waitFor(() => expect(onVerdictSaved).toHaveBeenCalled());
+
+    const call = fetchMock.mock.calls.find((entry) =>
+      String(entry[0]).endsWith(`/api/v1/emails/${UUID}/verdict`),
+    );
+    expect(call).toBeTruthy();
+    expect(JSON.parse(String(call?.[1]?.body))).toEqual({ verdict: 'malicious' });
+  });
+
+  it('shows a stored verdict and clears it with a null verdict', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/verdict')) {
+        expect(init?.method).toBe('PUT');
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ email_id: UUID, analyst_verdict: null, analyst_verdict_at: null }),
+        };
+      }
+      if (url.includes('/integrity')) {
+        return { ok: true, status: 200, json: async () => ({ evidence_present: true, verified: true }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ id: UUID, status: 'parsed', size_bytes: 856, sha256: 'a'.repeat(64), received_at: null }) };
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const onVerdictSaved = vi.fn();
+    const bundle = bundleFixture({ report: reportFixture({ analyst_verdict: 'safe' }) });
+    renderPage(loaded(bundle), { onVerdictSaved });
+
+    const control = screen.getByRole('group', { name: 'Analyst verdict' });
+    expect(within(control).getByText('Safe', { selector: '.analyst-verdict__current' })).toBeTruthy();
+    expect(within(control).getByRole('button', { name: 'Safe' }).getAttribute('aria-pressed')).toBe('true');
+
+    fireEvent.click(within(control).getByRole('button', { name: 'Clear' }));
+    await waitFor(() => expect(onVerdictSaved).toHaveBeenCalled());
+    const call = fetchMock.mock.calls.find((entry) =>
+      String(entry[0]).endsWith(`/api/v1/emails/${UUID}/verdict`),
+    );
+    expect(JSON.parse(String(call?.[1]?.body))).toEqual({ verdict: null });
+  });
+
+  it('shows a safe error when saving the verdict fails and does not reload', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/verdict')) {
+        return { ok: false, status: 500, json: async () => ({ detail: 'internal stack trace' }) };
+      }
+      if (url.includes('/integrity')) {
+        return { ok: true, status: 200, json: async () => ({ evidence_present: true, verified: true }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ id: UUID, status: 'parsed', size_bytes: 856, sha256: 'a'.repeat(64), received_at: null }) };
+    }));
+    const onVerdictSaved = vi.fn();
+    renderPage(loaded(bundleFixture()), { onVerdictSaved });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Needs review' }));
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toBeTruthy());
+    expect(screen.getByRole('alert').textContent).not.toContain('stack trace');
+    expect(onVerdictSaved).not.toHaveBeenCalled();
   });
 
   it('requests the digest using the loaded report UUID', async () => {

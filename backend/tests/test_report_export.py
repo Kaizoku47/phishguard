@@ -20,7 +20,7 @@ from app.core.config import Settings
 from app.core.exceptions import AnalysisNotPerformedError, EvidenceStorageError, NotFoundError
 from app.main import create_app
 from app.services.report import snapshot as snapshot_module
-from app.services.report.pdf import render_report_pdf, signal_status
+from app.services.report.pdf import analyst_verdict_label, render_report_pdf, signal_status
 from app.services.report.snapshot import (
     ExportAnalysis,
     ExportAttachment,
@@ -65,7 +65,9 @@ class FakeFactory:
         return self.session
 
 
-def make_evidence(uuid: str, digest: str | None, status: str = "parsed") -> SimpleNamespace:
+def make_evidence(
+    uuid: str, digest: str | None, status: str = "parsed", analyst_verdict: str | None = None
+) -> SimpleNamespace:
     return SimpleNamespace(
         id=UUID(uuid),
         status=status,
@@ -76,6 +78,10 @@ def make_evidence(uuid: str, digest: str | None, status: str = "parsed") -> Simp
         defect_count=0,
         failure_reason=None,
         storage_id="aa/bb/never-exposed.eml",
+        analyst_verdict=analyst_verdict,
+        analyst_verdict_at=(
+            datetime(2026, 12, 15, 8, 0, tzinfo=UTC) if analyst_verdict is not None else None
+        ),
     )
 
 
@@ -182,12 +188,17 @@ def patch_snapshot_loaders(
     *,
     digest_a: str | None = DIGEST_A,
     digest_b: str | None = DIGEST_B,
+    analyst_verdict: str | None = None,
 ) -> list[Any]:
     sessions: list[Any] = []
 
     async def load_evidence(session: Any, email_id: UUID) -> SimpleNamespace:
         sessions.append(session)
-        return make_evidence(str(email_id), digest_a if str(email_id) == UUID_A else digest_b)
+        return make_evidence(
+            str(email_id),
+            digest_a if str(email_id) == UUID_A else digest_b,
+            analyst_verdict=analyst_verdict,
+        )
 
     async def load_analysis(session: Any, email_id: UUID) -> SimpleNamespace:
         return make_analysis(0)
@@ -352,6 +363,63 @@ def test_signal_status_keeps_the_four_states_apart() -> None:
     assert signal_status(signal()) == ("Checked — neutral", "0 points")
     # A failed auth method the 30-point cap reduced to zero keeps its severity.
     assert signal_status(signal(severity="medium")) == ("Checked — cap reached", "0 points")
+
+
+def test_analyst_verdict_label_keeps_states_apart() -> None:
+    assert analyst_verdict_label(None) == "Not set"
+    assert analyst_verdict_label("malicious") == "Malicious"
+    assert analyst_verdict_label("safe") == "Safe"
+    assert analyst_verdict_label("needs_review") == "Needs review"
+
+
+@pytest.mark.asyncio
+async def test_snapshot_carries_analyst_verdict(monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_snapshot_loaders(monkeypatch, analyst_verdict="malicious")
+    snapshot = await assemble_report_snapshot(UUID(UUID_A), FakeFactory(FakeSession()), settings())
+    assert snapshot.evidence.analyst_verdict == "malicious"
+    assert snapshot.evidence.analyst_verdict_at == "2026-12-15T08:00:00Z"
+    # The automated result is untouched by the human decision.
+    assert snapshot.analysis.score == 0
+    assert snapshot.analysis.risk_band == "low"
+
+
+def test_pdf_prints_analyst_verdict_beside_the_score(tmp_path: Path) -> None:
+    if shutil.which("pdftotext") is None:
+        pytest.skip("pdftotext not installed")
+    snapshot = make_snapshot()
+    snapshot.evidence.analyst_verdict = "needs_review"
+    pdf = tmp_path / "verdict.pdf"
+    pdf.write_bytes(render_report_pdf(snapshot))
+    pdftotext = shutil.which("pdftotext") or "pdftotext"
+    text = subprocess.run(  # noqa: S603 - fixed local tool, no user input
+        [pdftotext, str(pdf), "-"],  # noqa: S607 - resolved above
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    flat = " ".join(text.split())
+    assert "Analyst verdict" in flat
+    assert "Needs review" in flat
+    assert "recorded human decision" in flat
+    assert "This is automated analysis, not a human analyst conclusion" not in flat
+
+
+def test_pdf_keeps_the_automated_note_without_a_verdict(tmp_path: Path) -> None:
+    if shutil.which("pdftotext") is None:
+        pytest.skip("pdftotext not installed")
+    pdf = tmp_path / "no-verdict.pdf"
+    pdf.write_bytes(render_report_pdf(make_snapshot()))
+    pdftotext = shutil.which("pdftotext") or "pdftotext"
+    text = subprocess.run(  # noqa: S603 - fixed local tool, no user input
+        [pdftotext, str(pdf), "-"],  # noqa: S607 - resolved above
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    flat = " ".join(text.split())
+    assert "Analyst verdict" in flat
+    assert "Not set" in flat
+    assert "This is automated analysis, not a human analyst conclusion" in flat
 
 
 def test_pdf_renders_multiple_pages() -> None:
