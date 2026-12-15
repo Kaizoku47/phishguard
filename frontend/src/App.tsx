@@ -802,6 +802,9 @@ function App() {
             if (report.state.status === 'error') void report.load(report.state.uuid);
           }}
           onCancel={report.cancel}
+          onVerdictSaved={() => {
+            if (report.state.status === 'loaded') void report.load(report.state.uuid);
+          }}
         />
       )}
     </>

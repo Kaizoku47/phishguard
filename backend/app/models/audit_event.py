@@ -41,6 +41,9 @@ EVENT_REPARSE_COMPLETED = "reparse_completed"
 EVENT_MAILBOX_MESSAGE_SKIPPED = "mailbox_message_skipped"
 EVENT_MAILBOX_UIDVALIDITY_CHANGED = "mailbox_uidvalidity_changed"
 EVENT_MAILBOX_POLL_COMPLETED = "mailbox_poll_completed"
+# A human analyst set or cleared the verdict on one evidence row. The detail
+# holds the new value only, never message content.
+EVENT_ANALYST_VERDICT_SET = "analyst_verdict_set"
 
 AUDIT_EVENT_TYPES: tuple[str, ...] = (
     EVENT_UPLOADED,
@@ -50,6 +53,7 @@ AUDIT_EVENT_TYPES: tuple[str, ...] = (
     EVENT_MAILBOX_MESSAGE_SKIPPED,
     EVENT_MAILBOX_UIDVALIDITY_CHANGED,
     EVENT_MAILBOX_POLL_COMPLETED,
+    EVENT_ANALYST_VERDICT_SET,
 )
 
 
