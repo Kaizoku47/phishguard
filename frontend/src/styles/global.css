@@ -1750,8 +1750,20 @@ button.close-nav {
 }
 
 .intel-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   color: var(--muted-deep);
+}
+
+.intel-empty .intel-empty-title {
   font-style: italic;
+}
+
+.intel-empty .intel-empty-detail {
+  font-size: var(--text-2xs);
+  font-style: italic;
+  opacity: 0.85;
 }
 
 .severity-badge {
@@ -2634,6 +2646,15 @@ button.close-nav {
 
 /* Limitations and next steps are guidance, not findings: they get real bullets
    so each item reads as a separate instruction instead of one paragraph block. */
+/* Caveat under a report subblock. Muted and small so it never reads as a
+   measurement, and never as a verdict. */
+.report-subnote {
+  margin: var(--space-2) 0 0;
+  color: var(--muted);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+
 .report-note-list {
   margin: 0;
   padding-left: var(--space-5);

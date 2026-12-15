@@ -146,6 +146,19 @@ Guard requirements:
 8. **One place to review.** The guard is a small, well-tested module with tests
    for each refusal case above.
 
+The complete host list today is `otx.alienvault.com` (OTX indicators),
+`data.iana.org` (RDAP bootstrap), the registry hosts that bootstrap file lists
+(RDAP registration and its WHOIS-equivalent fields), `cloudflare-dns.com` (the
+sender MX question only, in `intel.lookup_dns`) and `openipdata.org` (country and
+network of the primary mail host). The DNS resolver receives one domain: the one
+the From address claims. The location service receives one address: the mail
+host's, which DNS already returned and which was validated against the
+private/reserved ranges. No message content, recipient or client address is sent.
+`PHISHGUARD_RDAP_ENABLED=false`, `PHISHGUARD_DNS_CHECKS_ENABLED=false` and
+`PHISHGUARD_GEO_ENABLED=false` remove the last three without touching the OTX
+key. A reverse (PTR) lookup runs through the system resolver on that same
+validated address.
+
 ## 6. Secret management
 
 - No credential, token or key is committed to the repository. `.env` is ignored;

@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Any
-from urllib.parse import quote, urlparse, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlparse, urlsplit
 
 from pydantic import SecretStr
 
@@ -58,6 +58,31 @@ RDAP_MAX_LOOKUPS = 3
 RDAP_MIN_INTERVAL_SECONDS = 1.0
 RDAP_NEW_DOMAIN_DAYS = 30
 RDAP_RECENT_DOMAIN_DAYS = 90
+
+# Sender DNS checks. ``socket.getaddrinfo`` can only ask for address records, so
+# the mail-exchanger question needs a resolver interface the standard library
+# does not expose. DNS-over-HTTPS answers it as JSON over the same pinned,
+# capped, redirect-refusing client that OTX and RDAP already use: no new
+# dependency, no second socket code path, and one fixed host. The sender domain
+# is the only value sent, and it is already sent to OTX and RDAP.
+DNS_DOH_HOST = "cloudflare-dns.com"
+DNS_DOH_PATH = "/dns-query"
+DNS_DOH_ACCEPT = "application/dns-json"
+DNS_MX_RECORD_TYPE = 15
+DNS_RCODE_NOERROR = 0
+DNS_RCODE_NXDOMAIN = 3
+DNS_MAX_MAIL_EXCHANGERS = 5
+
+# IP geolocation of the primary mail host, keyless over HTTPS. Only that
+# address is sent: a public address the resolver already returned. Never the
+# recipient, the sender's own client, or any part of the message body. Latitude
+# and longitude are deliberately not kept: a country and a network answer the
+# analyst's question, and precise coordinates of a shared server are noise.
+GEO_HOST = "openipdata.org"
+GEO_PATH_PREFIX = "/json/"
+GEO_PROVIDER = "openipdata"
+GEO_MAX_TEXT = 64
+GEO_MAX_NETWORK = 96
 
 _RDAP_BOOTSTRAP: tuple[float, dict[str, str]] | None = None
 _RDAP_BOOTSTRAP_LOCK = threading.Lock()
@@ -115,6 +140,8 @@ class IntelligenceResult:
     hashes: dict[str, dict[str, Any]] = field(default_factory=dict)
     urls: dict[str, dict[str, Any]] = field(default_factory=dict)
     registrations: dict[str, dict[str, Any]] = field(default_factory=dict)
+    dns: dict[str, dict[str, Any]] = field(default_factory=dict)
+    geo: dict[str, dict[str, Any]] = field(default_factory=dict)
     missing: list[dict[str, str]] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
@@ -123,6 +150,8 @@ class IntelligenceResult:
             "hashes": deepcopy(self.hashes),
             "urls": deepcopy(self.urls),
             "registrations": deepcopy(self.registrations),
+            "dns": deepcopy(self.dns),
+            "geo": deepcopy(self.geo),
             "missing": list(self.missing),
         }
 
@@ -286,6 +315,7 @@ def _build_request(
     api_key: SecretStr | None,
     host: str = OTX_HOST,
     extra_headers: tuple[tuple[str, str], ...] = (),
+    accept: str = "application/json",
 ) -> bytes:
     key = api_key.get_secret_value() if api_key is not None else ""
     if key:
@@ -298,7 +328,7 @@ def _build_request(
         lines.append(f"{name}: {value}")
     lines.extend(
         [
-            "Accept: application/json",
+            f"Accept: {accept}",
             "User-Agent: phishguard-backend/2.3.6",
             "Connection: close",
             "",
@@ -496,6 +526,7 @@ def _pinned_https_get(
     pinned: tuple[int, ipaddress.IPv4Address | ipaddress.IPv6Address],
     host: str = OTX_HOST,
     port: int = OTX_PORT,
+    accept: str = "application/json",
 ) -> bytes:
     """Make one request over a socket pinned to a previously validated IP."""
     family, address = pinned
@@ -519,7 +550,7 @@ def _pinned_https_get(
         raise IntelligenceUnavailableError("tls_failure") from None
 
     try:
-        connection.sendall(_build_request(path, api_key, host=host))
+        connection.sendall(_build_request(path, api_key, host=host, accept=accept))
         raw = _read_capped(connection, settings.intel_max_response_bytes, deadline)
     except TimeoutError:
         raise IntelligenceUnavailableError("provider_timeout") from None
@@ -788,17 +819,74 @@ def _rdap_bootstrap_hosts(settings: Settings) -> dict[str, str]:
     return mapping
 
 
-def _rdap_registrar(payload: dict[str, Any]) -> str | None:
+def _rdap_entity_name(payload: dict[str, Any], role: str) -> str | None:
+    """Formatted name (or organisation) of the first entity with ``role``.
+
+    This is the WHOIS registrant field. Most gTLDs redact it now, so absence is
+    normal and is reported as "not published", never as a failure.
+    """
     for entity in payload.get("entities") or []:
-        if not isinstance(entity, dict) or "registrar" not in (entity.get("roles") or []):
+        if not isinstance(entity, dict) or role not in (entity.get("roles") or []):
             continue
         vcard = entity.get("vcardArray")
         if not isinstance(vcard, list) or len(vcard) != 2 or not isinstance(vcard[1], list):
             continue
         for entry in vcard[1]:
-            if isinstance(entry, list) and entry[:1] == ["fn"] and isinstance(entry[3], str):
-                return entry[3][:96]
+            if (
+                isinstance(entry, list)
+                and entry[:1] in (["fn"], ["org"])
+                and isinstance(entry[3], str)
+                and entry[3].strip()
+            ):
+                return entry[3].strip()[:96]
     return None
+
+
+def _rdap_event(payload: dict[str, Any], action: str) -> datetime | None:
+    """One registry event date, parsed as ISO 8601 or an RFC 5322 date."""
+    for event in payload.get("events") or []:
+        if not isinstance(event, dict) or event.get("eventAction") != action:
+            continue
+        raw_date = event.get("eventDate")
+        if not isinstance(raw_date, str):
+            return None
+        try:
+            # RDAP publishes ISO 8601, e.g. "1997-09-15T04:00:00Z".
+            value = datetime.fromisoformat(raw_date.replace("Z", "+00:00"))
+        except ValueError:
+            try:
+                value = parsedate_to_datetime(raw_date)
+            except (TypeError, ValueError):
+                return None
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=UTC)
+        return value.astimezone(UTC)
+    return None
+
+
+def _iso(value: datetime) -> str:
+    return value.isoformat().replace("+00:00", "Z")
+
+
+def _rdap_nameservers(payload: dict[str, Any]) -> list[str]:
+    names: list[str] = []
+    for server in payload.get("nameservers") or []:
+        if not isinstance(server, dict):
+            continue
+        name = server.get("ldhName")
+        if not isinstance(name, str):
+            continue
+        try:
+            normalized = _normalize_domain(name)
+        except IntelligenceUnavailableError:
+            continue
+        if normalized not in names:
+            names.append(normalized)
+    return names[:8]
+
+
+def _rdap_status(payload: dict[str, Any]) -> list[str]:
+    return [item.strip()[:48] for item in payload.get("status") or [] if isinstance(item, str)][:8]
 
 
 def lookup_registration(domain: str, settings: Settings) -> dict[str, Any]:
@@ -848,34 +936,237 @@ def lookup_registration(domain: str, settings: Settings) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise IntelligenceUnavailableError("malformed_response")
 
-    registered_at: datetime | None = None
-    for event in payload.get("events") or []:
-        if not isinstance(event, dict):
-            continue
-        if event.get("eventAction") == "registration" and isinstance(event.get("eventDate"), str):
-            raw_date = event["eventDate"]
-            try:
-                # RDAP publishes ISO 8601, e.g. "1997-09-15T04:00:00Z".
-                registered_at = datetime.fromisoformat(raw_date.replace("Z", "+00:00"))
-            except ValueError:
-                try:
-                    registered_at = parsedate_to_datetime(raw_date)
-                except (TypeError, ValueError):
-                    registered_at = None
-            break
-
+    registered_at = _rdap_event(payload, "registration")
     if registered_at is None:
         raise IntelligenceUnavailableError("no_registration_event")
-    if registered_at.tzinfo is None:
-        registered_at = registered_at.replace(tzinfo=UTC)
+    expires_at = _rdap_event(payload, "expiration")
 
     age_days = (datetime.now(UTC) - registered_at).days
     return {
         "provider": "rdap",
-        "registered_at": registered_at.isoformat().replace("+00:00", "Z"),
+        "registered_at": _iso(registered_at),
         "age_days": max(0, age_days),
-        "registrar": _rdap_registrar(payload),
+        "registrar": _rdap_entity_name(payload, "registrar"),
+        "registrant": _rdap_entity_name(payload, "registrant"),
+        "expires_at": _iso(expires_at) if expires_at is not None else None,
+        "status": _rdap_status(payload),
+        "nameservers": _rdap_nameservers(payload),
     }
+
+
+def _doh_mx(domain: str, settings: Settings) -> tuple[bool, list[str]]:
+    """Ask one DNS-over-HTTPS question; return (domain_exists, mail exchangers).
+
+    ``domain_exists`` is false only for NXDOMAIN, which is an answer, not a
+    failure: the domain publishes no records at all. Every other non-zero return
+    code is recorded as a failed lookup so the report shows a gap instead of
+    implying "no mail exchanger".
+    """
+    pinned = _validate_dns(DNS_DOH_HOST, settings)
+    _wait_for_pace()
+    raw = _pinned_https_get(
+        f"{DNS_DOH_PATH}?{urlencode({'name': domain, 'type': 'MX'})}",
+        None,
+        settings,
+        pinned,
+        host=DNS_DOH_HOST,
+        port=443,
+        accept=DNS_DOH_ACCEPT,
+    )
+    status, _, body = _parse_http_response(raw, settings.intel_max_response_bytes)
+    if 300 <= status < 400:
+        raise IntelligenceUnavailableError("redirect_refused")
+    if status == 429:
+        raise IntelligenceUnavailableError("provider_rate_limited")
+    if status in (401, 403):
+        raise IntelligenceUnavailableError("unauthorized")
+    if status >= 500:
+        raise IntelligenceUnavailableError("provider_server_error")
+    if status != 200:
+        raise IntelligenceUnavailableError("provider_http_error")
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise IntelligenceUnavailableError("malformed_response") from None
+    if not isinstance(payload, dict):
+        raise IntelligenceUnavailableError("malformed_response")
+
+    rcode = payload.get("Status")
+    if isinstance(rcode, bool) or not isinstance(rcode, int):
+        raise IntelligenceUnavailableError("malformed_response")
+    if rcode not in (DNS_RCODE_NOERROR, DNS_RCODE_NXDOMAIN):
+        raise IntelligenceUnavailableError("dns_query_failed")
+    answers = payload.get("Answer", [])
+    if not isinstance(answers, list):
+        raise IntelligenceUnavailableError("malformed_response")
+
+    exchanges: list[tuple[int, str]] = []
+    for answer in answers:
+        if not isinstance(answer, dict):
+            raise IntelligenceUnavailableError("malformed_response")
+        if answer.get("type") != DNS_MX_RECORD_TYPE:
+            continue
+        data = answer.get("data")
+        if not isinstance(data, str):
+            raise IntelligenceUnavailableError("malformed_response")
+        preference_text, _, exchange = data.strip().partition(" ")
+        try:
+            preference = int(preference_text)
+            name = _normalize_domain(exchange)
+        except (ValueError, IntelligenceUnavailableError):
+            continue
+        if 0 <= preference <= 65535 and all(name != existing for _, existing in exchanges):
+            exchanges.append((preference, name))
+
+    # Deterministic order, and the lowest preference is the primary mail host the
+    # reverse lookup asks about.
+    exchanges.sort()
+    names = [name for _, name in exchanges[:DNS_MAX_MAIL_EXCHANGERS]]
+    return rcode == DNS_RCODE_NOERROR, names
+
+
+def _reverse_names(address: str, settings: Settings) -> list[str] | None:
+    """Reverse (PTR) name for one already-validated public address.
+
+    ``None`` means the answer was not determined (timeout or resolver error);
+    ``[]`` means the address was asked about and publishes no reverse record.
+    The two must stay apart: an undetermined lookup is a gap, not a finding.
+    """
+    remaining = settings.intel_timeout_seconds
+    future = _dns_executor().submit(socket.gethostbyaddr, address)
+    try:
+        name = future.result(timeout=remaining)[0]
+    except TimeoutError:
+        future.cancel()  # best effort only; cannot stop gethostbyaddr
+        return None
+    except OSError:
+        # socket.herror is an OSError: the address has no PTR record.
+        return []
+    except (IndexError, TypeError):
+        return None
+    if not isinstance(name, str):
+        return []
+    normalized = name.strip().lower().rstrip(".")
+    return [normalized[:253]] if normalized else []
+
+
+def lookup_dns(domain: str, settings: Settings) -> dict[str, Any]:
+    """Mail-exchanger, address and reverse-DNS facts for the sender domain.
+
+    Read-only: one DNS question is asked about a name the message claims, and no
+    host from the message is contacted. The real sending host is unknowable here
+    because Received headers are sender-controlled claims, so the reverse lookup
+    asks about the domain's primary mail host and says so in the report.
+    ``primary_address`` is the validated address everything else keys off; it is
+    ``None`` when the mail host did not resolve to a public address.
+    """
+    normalized = _normalize_domain(domain)
+    exists, exchangers = _doh_mx(normalized, settings)
+    address: str | None = None
+    reverse: list[str] | None = None
+    if exchangers:
+        try:
+            _, resolved = _validate_dns(exchangers[0], settings)
+        except IntelligenceUnavailableError:
+            resolved = None
+        if resolved is not None:
+            address = str(resolved)
+            reverse = _reverse_names(address, settings)
+    return {
+        "provider": "dns",
+        "exists": exists,
+        "mail_exchangers": exchangers,
+        "primary_address": address,
+        "reverse_names": reverse,
+    }
+
+
+def _text_field(payload: dict[str, Any], name: str, maximum: int) -> str | None:
+    value = payload.get(name)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value.strip()[:maximum]
+
+
+def lookup_geo(address: str, settings: Settings) -> dict[str, Any]:
+    """Country and network for one validated public address, keyless.
+
+    The address must already be a global one: a private or reserved address is
+    refused here as well, so a future caller cannot turn this into a probe of an
+    internal network. The answer is context about a mail server, never a claim
+    about the person who sent the message.
+    """
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError:
+        raise IntelligenceUnavailableError("invalid_indicator") from None
+    if _is_unsafe_address(parsed):
+        raise IntelligenceUnavailableError("invalid_indicator")
+    canonical = str(parsed)
+
+    key = _cache_key("geo", canonical)
+    cached = _cache_get(key)
+    if cached is not None:
+        return cached
+
+    pinned = _validate_dns(GEO_HOST, settings)
+    _wait_for_pace()
+    raw = _pinned_https_get(
+        f"{GEO_PATH_PREFIX}{canonical}",
+        None,
+        settings,
+        pinned,
+        host=GEO_HOST,
+        port=443,
+    )
+    status, _, body = _parse_http_response(raw, settings.intel_max_response_bytes)
+    if 300 <= status < 400:
+        raise IntelligenceUnavailableError("redirect_refused")
+    if status == 404:
+        raise IntelligenceUnavailableError("not_found")
+    if status == 429:
+        raise IntelligenceUnavailableError("provider_rate_limited")
+    if status >= 500:
+        raise IntelligenceUnavailableError("provider_server_error")
+    if status != 200:
+        raise IntelligenceUnavailableError("provider_http_error")
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise IntelligenceUnavailableError("malformed_response") from None
+    if not isinstance(payload, dict):
+        raise IntelligenceUnavailableError("malformed_response")
+    # A reply about a different address is not an answer to this question.
+    if payload.get("ip") != canonical:
+        raise IntelligenceUnavailableError("malformed_response")
+
+    asn = payload.get("asn")
+    if isinstance(asn, bool) or not isinstance(asn, int):
+        asn = None
+    value = {
+        "provider": GEO_PROVIDER,
+        "ip": canonical,
+        "country_code": _text_field(payload, "country_code", 2),
+        "country_name": _text_field(payload, "country_name", GEO_MAX_TEXT),
+        "city": _text_field(payload, "city_name", GEO_MAX_TEXT),
+        "asn": asn,
+        "network": _text_field(payload, "org", GEO_MAX_NETWORK)
+        or _text_field(payload, "as_name", GEO_MAX_NETWORK),
+    }
+    if not (value["country_code"] or value["country_name"] or value["network"]):
+        raise IntelligenceUnavailableError("malformed_response")
+    _cache_put(key, value)
+    return value
+
+
+def _sender_domain(parsed: Any) -> str | None:
+    """The normalized domain part of the From address, or ``None``."""
+    from_address = getattr(parsed, "from_address", None)
+    if not isinstance(from_address, str) or "@" not in from_address:
+        return None
+    with contextlib.suppress(IntelligenceUnavailableError):
+        return _normalize_domain(from_address.rsplit("@", 1)[1])
+    return None
 
 
 def _missing(target: str, reason: str) -> dict[str, str]:
@@ -886,16 +1177,16 @@ def collect_intelligence(parsed: Any, attachments: Any, settings: Settings) -> I
     """Collect supplementary OTX data without changing deterministic scoring.
 
     Provider failures are recorded as missing intelligence and never raised to
-    the caller. No URL from the message is fetched: only normalized domains and
-    attachment digests are used as indicators against the fixed OTX endpoint.
+    the caller. No URL from the message is fetched: normalized domains, URL
+    indicators and attachment digests are sent to the fixed OTX endpoint, and
+    no connection is ever made to a host taken from message content.
     """
     result = IntelligenceResult()
 
     domains: list[str] = []
-    from_address = getattr(parsed, "from_address", None)
-    if isinstance(from_address, str) and "@" in from_address:
-        with contextlib.suppress(IntelligenceUnavailableError):
-            domains.append(_normalize_domain(from_address.rsplit("@", 1)[1]))
+    sender = _sender_domain(parsed)
+    if sender:
+        domains.append(sender)
     for link in getattr(parsed, "links", []) or []:
         host = link.get("host") if isinstance(link, dict) else getattr(link, "host", None)
         if not isinstance(host, str):
@@ -912,17 +1203,27 @@ def collect_intelligence(parsed: Any, attachments: Any, settings: Settings) -> I
             hashes.append(_normalize_hash(digest))
 
     urls: list[str] = []
+    encoded_urls: dict[str, str] = {}
     for link in getattr(parsed, "links", []) or []:
         url = link.get("url") if isinstance(link, dict) else getattr(link, "url", None)
         if not isinstance(url, str):
             continue
-        with contextlib.suppress(IntelligenceUnavailableError):
-            urls.append(_normalize_url(url))
+        try:
+            indicator = _normalize_url(url)
+        except IntelligenceUnavailableError:
+            continue
+        # The bucket is keyed by the plain URL so the report can match a link
+        # against its result without re-implementing the percent-encoding; the
+        # encoded form is only for the request path.
+        rebuilt = unquote(indicator)
+        if rebuilt in encoded_urls:
+            continue
+        urls.append(rebuilt)
+        encoded_urls[rebuilt] = indicator
 
     for operation, indicators, target_bucket, result_bucket in (
         ("domain", dict.fromkeys(domains), "domains", result.domains),
         ("hash", dict.fromkeys(hashes), "hashes", result.hashes),
-        ("url", dict.fromkeys(urls), "urls", result.urls),
     ):
         ordered = list(indicators)
         for indicator in ordered[:MAX_LOOKUPS_PER_OPERATION]:
@@ -937,17 +1238,67 @@ def collect_intelligence(parsed: Any, attachments: Any, settings: Settings) -> I
             target = f"{PROVIDER_ID}:{target_bucket}:{indicator}"
             result.missing.append(_missing(target, "lookup_limit_reached"))
 
+    # URL lookups use the same shared guard; the URL itself is never visited.
+    for plain in urls[:MAX_LOOKUPS_PER_OPERATION]:
+        target = f"{PROVIDER_ID}:urls:{plain}"
+        try:
+            value = _lookup("url", encoded_urls[plain], settings)
+        except IntelligenceUnavailableError as exc:
+            result.missing.append(_missing(target, exc.reason))
+            continue
+        result.urls[plain] = value
+    for plain in urls[MAX_LOOKUPS_PER_OPERATION:]:
+        result.missing.append(_missing(f"{PROVIDER_ID}:urls:{plain}", "lookup_limit_reached"))
+
+    # Sender DNS: does the claimed domain publish a mail exchanger, and does its
+    # primary mail host answer a reverse lookup? One bounded lookup, sender only,
+    # and no signal reads it yet: a send-only domain legitimately has no MX, so
+    # scoring it needs its own owner decision.
+    if sender and getattr(settings, "dns_checks_enabled", True):
+        target = f"dns:mail_exchangers:{sender}"
+        cache_key = _cache_key("dns", sender)
+        cached = _cache_get(cache_key)
+        if cached is not None:
+            result.dns[sender] = cached
+        else:
+            try:
+                value = lookup_dns(sender, settings)
+            except IntelligenceUnavailableError as exc:
+                result.missing.append(_missing(target, exc.reason))
+            except (OSError, ValueError, KeyError, TypeError):
+                result.missing.append(_missing(target, "provider_error"))
+            else:
+                _cache_put(cache_key, value)
+                result.dns[sender] = value
+
+    # Geolocation of the primary mail host. It needs the DNS result above, and
+    # it has its own switch because it sends a mail server address to a public
+    # service that neither OTX nor the registry sees.
+    address = result.dns.get(sender, {}).get("primary_address") if sender else None
+    if sender and isinstance(address, str) and getattr(settings, "geo_enabled", True):
+        target = f"geo:mail_host:{sender}"
+        cache_key = _cache_key("geo", address)
+        cached = _cache_get(cache_key)
+        if cached is not None:
+            result.geo[sender] = cached
+        else:
+            try:
+                geo_value = lookup_geo(address, settings)
+            except IntelligenceUnavailableError as exc:
+                result.missing.append(_missing(target, exc.reason))
+            except (OSError, ValueError, KeyError, TypeError):
+                result.missing.append(_missing(target, "provider_error"))
+            else:
+                result.geo[sender] = geo_value
+
     if not getattr(settings, "rdap_enabled", True):
         return result
 
     # Registration age via RDAP (no API key). The sender domain goes first: it
     # is the domain the message claims to come from.
     registrable: list[str] = []
-    from_address = getattr(parsed, "from_address", None)
-    if isinstance(from_address, str) and "@" in from_address:
-        sender = registrable_domain(from_address.rsplit("@", 1)[1])
-        if sender:
-            registrable.append(sender)
+    if sender and registrable_domain(sender):
+        registrable.append(registrable_domain(sender))
     for host in domains:
         candidate = registrable_domain(host)
         if candidate and candidate not in registrable:

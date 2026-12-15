@@ -61,7 +61,12 @@ class ReputationEntrySchema(BaseModel):
 
 
 class RegistrationSchema(BaseModel):
-    """One validated RDAP registration entry."""
+    """One validated RDAP registration entry.
+
+    This is the WHOIS record through the registry's own HTTPS service:
+    registration and expiry dates, registrar, registrant (usually redacted),
+    status flags and nameservers.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -69,6 +74,41 @@ class RegistrationSchema(BaseModel):
     registered_at: str | None = None
     age_days: int | None = None
     registrar: str | None = None
+    registrant: str | None = None
+    expires_at: str | None = None
+    status: list[str] | None = None
+    nameservers: list[str] | None = None
+
+
+class GeoSchema(BaseModel):
+    """One validated mail-host location entry. No coordinates are stored."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str | None = None
+    ip: str | None = None
+    country_code: str | None = None
+    country_name: str | None = None
+    city: str | None = None
+    asn: int | None = None
+    network: str | None = None
+
+
+class DnsSchema(BaseModel):
+    """One validated sender DNS entry.
+
+    ``mail_exchangers`` and ``reverse_names`` are ``None`` when the answer was
+    not determined, and ``[]`` when the resolver answered with no record. The
+    two must stay distinguishable so a gap never reads as a clean answer.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str | None = None
+    exists: bool | None = None
+    mail_exchangers: list[str] | None = None
+    primary_address: str | None = None
+    reverse_names: list[str] | None = None
 
 
 class IntelligenceSchema(BaseModel):
@@ -76,6 +116,8 @@ class IntelligenceSchema(BaseModel):
     hashes: dict[str, ReputationEntrySchema] = {}
     urls: dict[str, ReputationEntrySchema] = {}
     registrations: dict[str, RegistrationSchema] = {}
+    dns: dict[str, DnsSchema] = {}
+    geo: dict[str, GeoSchema] = {}
     missing: list[MissingEvidenceSchema] = []
 
 
@@ -115,6 +157,32 @@ def _registration_entries(value: Any) -> dict[str, RegistrationSchema]:
     for key, item in value.items():
         try:
             entries[str(key)] = RegistrationSchema.model_validate(item)
+        except ValidationError:
+            continue
+    return entries
+
+
+def _dns_entries(value: Any) -> dict[str, DnsSchema]:
+    """Validate nested sender-DNS values before they reach the response model."""
+    if not isinstance(value, dict):
+        return {}
+    entries: dict[str, DnsSchema] = {}
+    for key, item in value.items():
+        try:
+            entries[str(key)] = DnsSchema.model_validate(item)
+        except ValidationError:
+            continue
+    return entries
+
+
+def _geo_entries(value: Any) -> dict[str, GeoSchema]:
+    """Validate nested geolocation values before they reach the response model."""
+    if not isinstance(value, dict):
+        return {}
+    entries: dict[str, GeoSchema] = {}
+    for key, item in value.items():
+        try:
+            entries[str(key)] = GeoSchema.model_validate(item)
         except ValidationError:
             continue
     return entries
@@ -188,6 +256,8 @@ async def email_report(
             hashes=_reputation_entries(intel.get("hashes")),
             urls=_reputation_entries(intel.get("urls")),
             registrations=_registration_entries(intel.get("registrations")),
+            dns=_dns_entries(intel.get("dns")),
+            geo=_geo_entries(intel.get("geo")),
             missing=_missing_entries(intel.get("missing")),
         ),
         narrative=analysis.narrative,

@@ -26,6 +26,24 @@ export function senderDomain(fromAddress: string | null | undefined): string {
   return match[1].replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
 }
 
+/**
+ * Entry for ``host`` in a bucket keyed by registrable domain.
+ *
+ * RDAP registration is keyed by the registrable domain (``example.test`` for
+ * ``mail.example.test``), and the browser must not re-implement the suffix
+ * heuristic the backend uses. A suffix match finds the key the collector chose;
+ * an exact hit wins, so a bucket keyed by the full domain also works.
+ */
+export function byDomain<T>(
+  bucket: Record<string, T> | undefined,
+  host: string,
+): T | undefined {
+  if (!bucket || host === NA) return undefined;
+  if (bucket[host]) return bucket[host];
+  const key = Object.keys(bucket).find((candidate) => host.endsWith(`.${candidate}`));
+  return key === undefined ? undefined : bucket[key];
+}
+
 export function fileExtension(filename: string | null | undefined): string {
   const name = display(filename, '');
   const base = name.split(/[\\/]/).pop() ?? '';

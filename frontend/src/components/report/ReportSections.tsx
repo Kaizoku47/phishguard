@@ -4,6 +4,7 @@ import type { InvestigationBundle, Signal } from '../../api/types';
 import { formatBytes, formatTimestamp } from '../../utils/format';
 import {
   authenticationMissing,
+  byDomain,
   defang,
   display,
   fileExtension,
@@ -133,10 +134,25 @@ export function SenderDomainSection({ bundle }: { bundle: InvestigationBundle })
   const { report, metadata } = bundle;
   const intelligence = report.intelligence;
   const domain = senderDomain(metadata.from_address);
+  // Every signal that is about the sender domain belongs here, including the
+  // evidence-backed ones. Omitting them let this block say "no sender signals"
+  // directly under a Findings table that listed a scored domain signal.
   const related = report.signals.filter((signal) =>
-    ['reply_to_mismatch', 'lookalike_sender_domain', 'free_mail_sender', 'suspicious_tld'].includes(signal.id),
+    [
+      'reply_to_mismatch',
+      'lookalike_sender_domain',
+      'free_mail_sender',
+      'suspicious_tld',
+      'display_name_brand_mismatch',
+      'newly_registered_domain',
+      'recently_registered_domain',
+      'benign_domain_whitelisted',
+    ].includes(signal.id),
   );
   const domainEntry = domain === NA ? undefined : intelligence.domains[domain];
+  const dnsEntry = domain === NA ? undefined : intelligence.dns?.[domain];
+  const registration = byDomain(intelligence.registrations, domain);
+  const geoEntry = domain === NA ? undefined : intelligence.geo?.[domain];
   const auth = authenticationMissing(report.missing_evidence);
 
   return (
@@ -144,7 +160,7 @@ export function SenderDomainSection({ bundle }: { bundle: InvestigationBundle })
       id="report-section-sender"
       title="Sender & Domain Analysis"
       description="Sender-claimed identity, derived domain and stored domain observations."
-      note="Sender values are claims, not verified identity. Domain registration age is checked through RDAP; WHOIS registrant details, DNS records and geolocation are not."
+      note="Sender values are claims, not verified identity. Registration data comes from the registry's RDAP service, the HTTPS replacement for WHOIS; the sender domain's mail exchanger, reverse record and mail host location are checked. Port-43 WHOIS, message routing and the real sending host are not."
     >
       <dl className="report-field-grid">
         <Field label="Sender address" value={display(metadata.from_address)} />
@@ -174,6 +190,122 @@ export function SenderDomainSection({ bundle }: { bundle: InvestigationBundle })
       </div>
 
       <div className="report-subblock">
+        <h4 className="surface-title">Registration record (WHOIS data via RDAP)</h4>
+        {registration ? (
+          <dl className="report-field-grid">
+            <Field label="Registered" value={display(registration.registered_at)} />
+            <Field
+              label="Age"
+              value={
+                registration.age_days === null || registration.age_days === undefined
+                  ? NA
+                  : `${registration.age_days} day(s)`
+              }
+            />
+            <Field label="Registrar" value={display(registration.registrar)} />
+            {/* Most registries redact this now. Saying so keeps an empty field
+                from reading like a lookup failure. */}
+            <Field
+              label="Registrant"
+              value={display(registration.registrant, 'Not published by the registry')}
+            />
+            <Field label="Expires" value={display(registration.expires_at)} />
+            <Field
+              label="Registry status"
+              value={
+                registration.status?.length
+                  ? registration.status.join(', ')
+                  : 'No status returned'
+              }
+            />
+            <Field
+              label="Nameservers"
+              value={
+                registration.nameservers?.length
+                  ? registration.nameservers.join(', ')
+                  : 'No nameservers returned'
+              }
+            />
+          </dl>
+        ) : (
+          <EmptyLine>
+            {`No registration record was returned for ${domain}. This is not a verdict.`}
+          </EmptyLine>
+        )}
+      </div>
+
+      <div className="report-subblock">
+        <h4 className="surface-title">DNS observations</h4>
+        {dnsEntry ? (
+          <dl className="report-field-grid">
+            <Field
+              label="Domain resolves"
+              value={
+                dnsEntry.exists === false
+                  ? 'No — the domain publishes no records'
+                  : dnsEntry.exists === true
+                    ? 'Yes'
+                    : NA
+              }
+            />
+            {/* [] is an answer ("no record"); null is a gap. The two read
+                differently so a failed lookup never looks like a finding. */}
+            <Field
+              label="Mail exchanger"
+              value={
+                dnsEntry.mail_exchangers === null || dnsEntry.mail_exchangers === undefined
+                  ? 'Not determined'
+                  : dnsEntry.mail_exchangers.length > 0
+                    ? dnsEntry.mail_exchangers.join(', ')
+                    : 'No mail exchanger record — not a verdict'
+              }
+            />
+            <Field label="Mail host address" value={display(dnsEntry.primary_address)} />
+            <Field
+              label="Reverse record (primary mail host)"
+              value={
+                dnsEntry.reverse_names === null || dnsEntry.reverse_names === undefined
+                  ? 'Not determined'
+                  : dnsEntry.reverse_names.length > 0
+                    ? dnsEntry.reverse_names.join(', ')
+                    : 'No reverse record — not a verdict'
+              }
+            />
+          </dl>
+        ) : (
+          <EmptyLine>
+            {domain === NA
+              ? 'No sender domain was returned, so no DNS check ran.'
+              : `No DNS result was returned for ${domain}. This is not a verdict.`}
+          </EmptyLine>
+        )}
+      </div>
+
+      <div className="report-subblock">
+        <h4 className="surface-title">Mail host location</h4>
+        {geoEntry ? (
+          <dl className="report-field-grid">
+            <Field
+              label="Country"
+              value={[display(geoEntry.country_name), geoEntry.country_code ?? ''].filter(Boolean).join(' · ')}
+            />
+            <Field label="City" value={display(geoEntry.city)} />
+            <Field label="Network" value={display(geoEntry.network)} />
+            <Field label="ASN" value={geoEntry.asn === null || geoEntry.asn === undefined ? NA : `AS${geoEntry.asn}`} />
+          </dl>
+        ) : (
+          <EmptyLine>
+            {dnsEntry?.primary_address
+              ? 'No location result was returned for the mail host. This is not a verdict.'
+              : 'No mail host address was returned, so no location check ran.'}
+          </EmptyLine>
+        )}
+        <p className="report-subnote">
+          This describes the mail server's network, not the person who sent the message.
+        </p>
+      </div>
+
+      <div className="report-subblock">
         <h4 className="surface-title">Related findings</h4>
         {related.length === 0 ? (
           <EmptyLine>No sender or domain signals were returned. No verdict is inferred.</EmptyLine>
@@ -191,8 +323,20 @@ export function UrlAnalysisSection({ bundle }: { bundle: InvestigationBundle }) 
   const { metadata, report } = bundle;
   const intelligence = report.intelligence;
   const links = Array.isArray(metadata.links) ? metadata.links : [];
+  // url_reputation_hit is the provider evidence this section exists to show;
+  // leaving it out made a pulse hit invisible next to its own URL row.
   const urlSignals = report.signals.filter((signal) =>
-    ['link_host_count', 'url_credential_scheme', 'punycode_host', 'suspicious_tld'].includes(signal.id),
+    [
+      'link_host_count',
+      'url_credential_scheme',
+      'punycode_host',
+      'suspicious_tld',
+      'url_reputation_hit',
+      'url_credential_path',
+      'url_ip_literal',
+      'url_shortener',
+      'anchor_text_brand_mismatch',
+    ].includes(signal.id),
   );
 
   return (
@@ -200,7 +344,7 @@ export function UrlAnalysisSection({ bundle }: { bundle: InvestigationBundle }) 
       id="report-section-urls"
       title="URL Analysis"
       description="URLs extracted from message bodies as text evidence."
-      note="These URLs are never fetched, resolved or visited. A missing reputation result is not a safety verdict. No normalized-URL field is returned by the API."
+      note="These URLs are never fetched, resolved or visited. Only the link text is sent to the reputation provider as an indicator. A missing reputation result is not a safety verdict."
     >
       {links.length === 0 ? (
         <EmptyLine>No URLs were returned by the metadata endpoint. This is not a safety verdict.</EmptyLine>
@@ -222,7 +366,13 @@ export function UrlAnalysisSection({ bundle }: { bundle: InvestigationBundle }) 
               {links.map((link, index) => {
                 const raw = display(link.url, NA);
                 const host = display(link.host, NA);
-                const entry = host === NA ? undefined : intelligence.domains[host];
+                // URLs are keyed by the plain link minus the fragment (the
+                // same normalization the collector applies), so a pulse hit on
+                // the link itself can be shown next to the link.
+                const urlEntry =
+                  raw !== NA ? intelligence.urls?.[raw.split('#')[0]] : undefined;
+                const domainEntry = host === NA ? undefined : intelligence.domains[host];
+                const entry = urlEntry ?? domainEntry;
                 return (
                   <tr key={index}>
                     <td>
@@ -239,7 +389,12 @@ export function UrlAnalysisSection({ bundle }: { bundle: InvestigationBundle }) 
                           </span>
                         </span>
                       ) : (
-                        <span className="intel-empty">{NO_RESULT} — not checked, by design</span>
+                        <span className="intel-empty">
+                          <span className="intel-empty-title">{NO_RESULT}</span>
+                          <span className="intel-empty-detail">
+                            Checked against OTX, no record found. The link was never visited.
+                          </span>
+                        </span>
                       )}
                     </td>
                   </tr>
@@ -328,6 +483,29 @@ export function ThreatIntelligenceSection({ bundle }: { bundle: InvestigationBun
   const entries = (values: Record<string, { provider?: string | null; reputation?: number | null; pulse_count?: number | null }>) =>
     Object.entries(values || {});
 
+  // A zero or a null is the provider saying nothing about the indicator. Printed
+  // alone it reads like a measurement, so it gets the same two-line state as the
+  // URL table: the value, then what it does and does not mean.
+  const value = (raw: number | null | undefined) => {
+    if (raw === null || raw === undefined) {
+      return (
+        <span className="intel-empty">
+          <span className="intel-empty-title">No value returned</span>
+          <span className="intel-empty-detail">The provider sent no value for this indicator.</span>
+        </span>
+      );
+    }
+    if (raw === 0) {
+      return (
+        <span className="intel-empty">
+          <span className="intel-empty-title">0</span>
+          <span className="intel-empty-detail">Zero is not proof of benign status.</span>
+        </span>
+      );
+    }
+    return String(raw);
+  };
+
   const table = (title: string, values: ReturnType<typeof entries>) => (
     <div className="report-subblock">
       <h4 className="surface-title">{title}</h4>
@@ -344,8 +522,8 @@ export function ThreatIntelligenceSection({ bundle }: { bundle: InvestigationBun
                 <tr key={indicator}>
                   <td><code>{indicator}</code></td>
                   <td>{display(entry.provider)}</td>
-                  <td>{entry.reputation ?? 'No value returned'}</td>
-                  <td>{entry.pulse_count ?? 'No value returned'}</td>
+                  <td>{value(entry.reputation)}</td>
+                  <td>{value(entry.pulse_count)}</td>
                 </tr>
               ))}
             </tbody>
@@ -363,6 +541,7 @@ export function ThreatIntelligenceSection({ bundle }: { bundle: InvestigationBun
       note="Reputation and pulse values are shown exactly as returned. Zero pulses or null values are not proof of benign status. Provider failures are never converted into malicious findings."
     >
       {table('Domain indicators', entries(intelligence.domains))}
+      {table('URL indicators', entries(intelligence.urls ?? {}))}
       {table('Hash indicators', entries(intelligence.hashes))}
 
       <div className="report-subblock">

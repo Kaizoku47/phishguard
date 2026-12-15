@@ -538,13 +538,57 @@ def render_report_pdf(snapshot: ReportExportSnapshot) -> bytes:
                     if auth_checked
                     else "Not checked — sender-controlled header not evaluated",
                 ),
+                (
+                    "Domain registration",
+                    ", ".join(
+                        (
+                            f"{key}: registered={entry.registered_at or NA}, "
+                            f"age={entry.age_days}d, registrar={entry.registrar or NA}, "
+                            f"registrant={entry.registrant or 'not published'}"
+                        )
+                        for key, entry in (snapshot.analysis.intelligence.registrations.items())
+                    )
+                    or "No registration record returned",
+                ),
+                (
+                    "Mail exchanger",
+                    ", ".join(
+                        ", ".join(entry.mail_exchangers or []) or "No mail exchanger record"
+                        for entry in snapshot.analysis.intelligence.dns.values()
+                    )
+                    or "No DNS result returned",
+                ),
+                (
+                    "Mail host location",
+                    ", ".join(
+                        (
+                            f"{entry.ip or NA}: "
+                            + (
+                                ", ".join(
+                                    part
+                                    for part in (
+                                        entry.city,
+                                        entry.country_name or entry.country_code,
+                                        entry.network,
+                                    )
+                                    if part
+                                )
+                                or NA
+                            )
+                        )
+                        for entry in snapshot.analysis.intelligence.geo.values()
+                    )
+                    or "No location result returned",
+                ),
             ]
         )
     )
     story.append(
         _p(
-            "Domain registration age is checked through RDAP. WHOIS registrant details, "
-            "DNS records and geolocation are not.",
+            "Registration data comes from the registry's RDAP service, the HTTPS "
+            "replacement for WHOIS; the sender domain's mail exchanger, reverse record "
+            "and mail host location are checked. Port-43 WHOIS, message routing and the "
+            "real sending host are not.",
             NOTE,
         )
     )

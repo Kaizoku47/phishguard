@@ -227,6 +227,15 @@ class Settings(BaseSettings):
     # RDAP needs no API key, so it has its own switch: an operator can keep the
     # deterministic path fully offline without also removing the OTX key.
     rdap_enabled: bool = Field(default=True, validation_alias="PHISHGUARD_RDAP_ENABLED")
+    # Sender MX and reverse-DNS checks ask a public DNS-over-HTTPS resolver. They
+    # need no key either, so they get their own switch: an operator who must not
+    # share sender domains with a third-party resolver can turn them off without
+    # touching OTX or RDAP.
+    dns_checks_enabled: bool = Field(default=True, validation_alias="PHISHGUARD_DNS_CHECKS_ENABLED")
+    # Geolocation of the sender's primary mail host. Separate switch: it sends a
+    # mail server address to a third-party service, which OTX and the registry
+    # never see. Needs the DNS result, so it does nothing when DNS checks are off.
+    geo_enabled: bool = Field(default=True, validation_alias="PHISHGUARD_GEO_ENABLED")
 
     @field_validator("otx_api_key")
     @classmethod

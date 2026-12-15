@@ -50,9 +50,50 @@ class ExportReputation(BaseModel):
     pulse_count: int | None = None
 
 
+class ExportRegistration(BaseModel):
+    """WHOIS-equivalent registry entry. Every stored key is declared: the model
+    refuses unknown fields, so an undeclared one would drop the whole entry."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str | None = None
+    registered_at: str | None = None
+    age_days: int | None = None
+    registrar: str | None = None
+    registrant: str | None = None
+    expires_at: str | None = None
+    status: list[str] | None = None
+    nameservers: list[str] | None = None
+
+
+class ExportDns(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str | None = None
+    exists: bool | None = None
+    mail_exchangers: list[str] | None = None
+    primary_address: str | None = None
+    reverse_names: list[str] | None = None
+
+
+class ExportGeo(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str | None = None
+    ip: str | None = None
+    country_code: str | None = None
+    country_name: str | None = None
+    city: str | None = None
+    asn: int | None = None
+    network: str | None = None
+
+
 class ExportIntelligence(BaseModel):
     domains: dict[str, ExportReputation] = Field(default_factory=dict)
     hashes: dict[str, ExportReputation] = Field(default_factory=dict)
+    registrations: dict[str, ExportRegistration] = Field(default_factory=dict)
+    dns: dict[str, ExportDns] = Field(default_factory=dict)
+    geo: dict[str, ExportGeo] = Field(default_factory=dict)
     missing: list[ExportMissingEvidence] = Field(default_factory=list)
 
 
@@ -174,6 +215,42 @@ def _reputations(value: Any) -> dict[str, ExportReputation]:
     return result
 
 
+def _registrations(value: Any) -> dict[str, ExportRegistration]:
+    result: dict[str, ExportRegistration] = {}
+    if not isinstance(value, dict):
+        return result
+    for key, item in value.items():
+        try:
+            result[str(key)] = ExportRegistration.model_validate(item)
+        except (ValidationError, TypeError, ValueError):
+            continue
+    return result
+
+
+def _dns(value: Any) -> dict[str, ExportDns]:
+    result: dict[str, ExportDns] = {}
+    if not isinstance(value, dict):
+        return result
+    for key, item in value.items():
+        try:
+            result[str(key)] = ExportDns.model_validate(item)
+        except (ValidationError, TypeError, ValueError):
+            continue
+    return result
+
+
+def _geo(value: Any) -> dict[str, ExportGeo]:
+    result: dict[str, ExportGeo] = {}
+    if not isinstance(value, dict):
+        return result
+    for key, item in value.items():
+        try:
+            result[str(key)] = ExportGeo.model_validate(item)
+        except (ValidationError, TypeError, ValueError):
+            continue
+    return result
+
+
 def _analysis_snapshot(analysis: AnalysisResult) -> ExportAnalysis:
     intelligence = analysis.intelligence_results or {}
     signals = _signals(analysis.signals)
@@ -185,6 +262,9 @@ def _analysis_snapshot(analysis: AnalysisResult) -> ExportAnalysis:
         intelligence=ExportIntelligence(
             domains=_reputations(intelligence.get("domains")),
             hashes=_reputations(intelligence.get("hashes")),
+            registrations=_registrations(intelligence.get("registrations")),
+            dns=_dns(intelligence.get("dns")),
+            geo=_geo(intelligence.get("geo")),
             missing=_missing(intelligence.get("missing")),
         ),
         narrative=analysis.narrative,
