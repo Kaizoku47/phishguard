@@ -82,6 +82,20 @@ def signal_status(signal: object) -> tuple[str, str]:
     return ("Checked — cap reached", "0 points")
 
 
+ANALYST_VERDICT_LABELS = {
+    "malicious": "Malicious",
+    "safe": "Safe",
+    "needs_review": "Needs review",
+}
+
+
+def analyst_verdict_label(value: str | None) -> str:
+    """Human state for the analyst verdict. Mirrored by ``analystVerdictLabel``."""
+    if value is None:
+        return "Not set"
+    return ANALYST_VERDICT_LABELS.get(value, "Not set")
+
+
 NARRATIVE_FALLBACK = (
     "AI-generated narrative is currently unavailable. The deterministic "
     "investigation results are still available."
@@ -432,6 +446,11 @@ def render_report_pdf(snapshot: ReportExportSnapshot) -> bytes:
                 ("Sender", snapshot.metadata.from_address),
                 ("Risk score", f"{snapshot.analysis.score} / 100"),
                 ("Risk band", f"{snapshot.analysis.risk_band} risk band"),
+                (
+                    "Analyst verdict",
+                    analyst_verdict_label(snapshot.evidence.analyst_verdict)
+                    + (" (human decision)" if snapshot.evidence.analyst_verdict else ""),
+                ),
                 ("Evidence SHA-256", snapshot.evidence.sha256 or NA),
                 ("Integrity verification", _integrity_label(snapshot)),
             ]
@@ -780,6 +799,11 @@ def render_report_pdf(snapshot: ReportExportSnapshot) -> bytes:
             [
                 ("Risk score", f"{snapshot.analysis.score} / 100"),
                 ("Risk band", snapshot.analysis.risk_band),
+                (
+                    "Analyst verdict",
+                    analyst_verdict_label(snapshot.evidence.analyst_verdict)
+                    + (" (human decision)" if snapshot.evidence.analyst_verdict else ""),
+                ),
                 ("Evaluated signals", len(evaluated)),
                 ("URLs", len(snapshot.metadata.links)),
                 ("Attachments", len(snapshot.attachments)),
@@ -789,13 +813,23 @@ def render_report_pdf(snapshot: ReportExportSnapshot) -> bytes:
     )
     story.append(Spacer(1, 2 * mm))
     story.append(_p("Limitations", BODY))
-    story.append(
-        _p(
-            "This is automated analysis, not a human analyst conclusion. No "
-            "definitive phishing or malware verdict is issued. Missing or "
-            "unverifiable evidence is not a clean result."
+    if snapshot.evidence.analyst_verdict is None:
+        story.append(
+            _p(
+                "This is automated analysis, not a human analyst conclusion. No "
+                "definitive phishing or malware verdict is issued. Missing or "
+                "unverifiable evidence is not a clean result."
+            )
         )
-    )
+    else:
+        story.append(
+            _p(
+                "The risk score and findings are automated analysis. The analyst "
+                f"verdict ({analyst_verdict_label(snapshot.evidence.analyst_verdict).lower()}) "
+                "is a recorded human decision. It is kept separate and does not "
+                "change the score. Missing or unverifiable evidence is not a clean result."
+            )
+        )
     story.append(
         _p(
             "Recommended analyst actions: verify SPF/DKIM/DMARC at the real "

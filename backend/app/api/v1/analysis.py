@@ -132,6 +132,10 @@ class ReportResponse(BaseModel):
     narrative_status: str
     narrative_reason: str | None
     narrative_reason_text: str | None = None
+    # A human decision stored on the evidence row. Display only: it never
+    # changes the score or any other automated field.
+    analyst_verdict: str | None = None
+    analyst_verdict_at: str | None = None
     engine_version: str
     created_at: str
 
@@ -264,6 +268,10 @@ async def email_report(
         narrative_status=analysis.narrative_status,
         narrative_reason=analysis.narrative_reason,
         narrative_reason_text=reason_text(analysis.narrative_reason),
+        analyst_verdict=evidence.analyst_verdict,
+        analyst_verdict_at=(
+            _iso(evidence.analyst_verdict_at) if evidence.analyst_verdict_at else None
+        ),
         engine_version=analysis.engine_version,
         created_at=_iso(analysis.created_at),
     )

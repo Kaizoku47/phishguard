@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, Download, LoaderCircle, ShieldCheck } from 'lucide-react';
-import type { InvestigationBundle } from '../../api/types';
+import type { AnalystVerdict, InvestigationBundle } from '../../api/types';
 import type { ReportState } from '../../hooks/useInvestigationReport';
-import { ApiError, fetchReportPdf } from '../../api/client';
+import { ApiError, fetchReportPdf, setAnalystVerdict } from '../../api/client';
 import { safeApiMessage } from '../../utils/api-messages';
 import { triggerPdfDownload } from '../../utils/pdf-download';
 import { useEvidenceDetails } from '../../hooks/useEvidenceDetails';
@@ -18,6 +18,7 @@ import {
   UrlAnalysisSection,
 } from './ReportSections';
 import EvidenceIntegritySection from './EvidenceIntegritySection';
+import { ANALYST_VERDICTS, analystVerdictLabel } from './report-utils';
 
 const UNKNOWN = 'Not available';
 
@@ -119,16 +120,73 @@ function narrativeSummary(bundle: InvestigationBundle): string | null {
   return null;
 }
 
+export function AnalystVerdictControl({
+  value,
+  saving = false,
+  error = null,
+  onSelect,
+}: {
+  value: AnalystVerdict | null;
+  saving?: boolean;
+  error?: string | null;
+  onSelect?: (verdict: AnalystVerdict | null) => void;
+}) {
+  const current = value ?? null;
+  return (
+    <div className="analyst-verdict" role="group" aria-label="Analyst verdict">
+      <span className="meta-label">Analyst verdict</span>
+      <span className={`analyst-verdict__current analyst-verdict__current--${current ?? 'unset'}`}>
+        {analystVerdictLabel(current)}
+      </span>
+      <div className="analyst-verdict__actions">
+        {ANALYST_VERDICTS.map((option) => (
+          <button
+            key={option.value}
+            type="button"
+            className={`btn btn--small analyst-verdict__option${current === option.value ? ' is-selected' : ''}`}
+            aria-pressed={current === option.value}
+            disabled={saving || !onSelect}
+            onClick={() => onSelect?.(option.value)}
+          >
+            {option.label}
+          </button>
+        ))}
+        {current && (
+          <button
+            type="button"
+            className="btn btn--small btn--ghost"
+            disabled={saving || !onSelect}
+            onClick={() => onSelect?.(null)}
+          >
+            Clear
+          </button>
+        )}
+      </div>
+      <p className="panel-note analyst-verdict__note">
+        A human decision, stored on the evidence row. It never changes the automated score.
+      </p>
+      {saving && <p role="status">Saving verdict…</p>}
+      {error && <p role="alert" className="analyst-verdict__error">{error}</p>}
+    </div>
+  );
+}
+
 export function InvestigationOverview({
   bundle,
   status,
   sha256,
   digestLoading = false,
+  onSetVerdict,
+  verdictSaving = false,
+  verdictError = null,
 }: {
   bundle: InvestigationBundle;
   status?: string | null;
   sha256?: string | null;
   digestLoading?: boolean;
+  onSetVerdict?: (verdict: AnalystVerdict | null) => void;
+  verdictSaving?: boolean;
+  verdictError?: string | null;
 }) {
   const { report, metadata } = bundle;
   const subject = metadata.subject?.trim() ? metadata.subject : UNKNOWN;
@@ -155,6 +213,14 @@ export function InvestigationOverview({
               {report.risk_band} risk band
             </span>
           </div>
+          {onSetVerdict && (
+            <AnalystVerdictControl
+              value={report.analyst_verdict ?? null}
+              saving={verdictSaving}
+              error={verdictError}
+              onSelect={onSetVerdict}
+            />
+          )}
         </div>
       </div>
 
@@ -188,16 +254,25 @@ export interface FullReportPageProps {
   onBack: () => void;
   onRetry?: () => void;
   onCancel?: () => void;
+  /** Called after a verdict is saved so the caller can reload the report. */
+  onVerdictSaved?: () => void;
 }
+
+type VerdictSaveState =
+  | { status: 'idle' }
+  | { status: 'saving' }
+  | { status: 'error'; message: string };
 
 export default function FullReportPage({
   reportState,
   onBack,
   onRetry,
   onCancel,
+  onVerdictSaved,
 }: FullReportPageProps) {
   const [activeSection, setActiveSection] = useState<string>(REPORT_SECTIONS[0].id);
   const [pdfExport, setPdfExport] = useState<PdfExportState>({ status: 'idle' });
+  const [verdictSave, setVerdictSave] = useState<VerdictSaveState>({ status: 'idle' });
   const titleRef = useRef<HTMLHeadingElement>(null);
   const exportController = useRef<AbortController | null>(null);
   const activeExportUuid = useRef<string | null>(null);
@@ -224,12 +299,34 @@ export default function FullReportPage({
 
   useEffect(() => {
     setPdfExport({ status: 'idle' });
+    setVerdictSave({ status: 'idle' });
     return () => {
       exportController.current?.abort();
       exportSeq.current += 1;
       activeExportUuid.current = null;
     };
   }, [uuid]);
+
+  async function handleSetVerdict(next: AnalystVerdict | null) {
+    if (reportState.status !== 'loaded' || !uuid) return;
+    const targetUuid = reportState.uuid;
+    setVerdictSave({ status: 'saving' });
+    try {
+      await setAnalystVerdict(targetUuid, next);
+      if (!mounted.current) return;
+      setVerdictSave({ status: 'idle' });
+      onVerdictSaved?.();
+    } catch (caught) {
+      if (!mounted.current) return;
+      const apiError = caught instanceof ApiError ? caught : null;
+      setVerdictSave({
+        status: 'error',
+        message: apiError
+          ? safeApiMessage(apiError.status, apiError.kind)
+          : 'The analyst verdict was not saved. Try again.',
+      });
+    }
+  }
 
 
   const evidence = useEvidenceDetails(uuid);
@@ -393,6 +490,9 @@ export default function FullReportPage({
                 status={evidence.status}
                 sha256={evidence.sha256}
                 digestLoading={evidence.loading}
+                verdictSaving={verdictSave.status === 'saving'}
+                verdictError={verdictSave.status === 'error' ? verdictSave.message : null}
+                onSetVerdict={(next) => void handleSetVerdict(next)}
               />
             </div>
 

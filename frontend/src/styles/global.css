@@ -2493,6 +2493,49 @@ button.close-nav {
   line-height: 1;
 }
 
+/* Human analyst verdict: a clearly separate control beside the automated
+   score, so no reader mistakes it for part of the engine's output. */
+.analyst-verdict {
+  display: grid;
+  justify-items: end;
+  gap: var(--space-1);
+  margin-top: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border-faint);
+  max-width: 22rem;
+}
+
+.analyst-verdict__current {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.analyst-verdict__current--unset {
+  color: var(--text-muted);
+}
+
+.analyst-verdict__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-1);
+}
+
+.analyst-verdict__option.is-selected {
+  border-color: var(--accent, #0e7490);
+  font-weight: 600;
+}
+
+.analyst-verdict__note {
+  margin: 0;
+  text-align: right;
+}
+
+.analyst-verdict__error {
+  margin: 0;
+  color: var(--danger, #b91c1c);
+}
+
 .report-overview__grid {
   display: grid;
   /* 300px keeps the six facts on a 3 + 3 grid instead of a ragged 4 + 2. */

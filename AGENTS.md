@@ -120,7 +120,7 @@ npx vitest run
 VITE_API_BASE_URL=https://phishguard.example.invalid npm run build
 ```
 
-Current baseline: backend **823 passed**, frontend **209 passed**.
+Current baseline: backend **832 passed**, frontend **221 passed**.
 
 Node **20.19+ is required** (Vite 7, Vitest 5). A system Node 18 fails `vitest`,
 `npm run build` and `test_ci_frontend_guard.py` with a `crypto.hash` error or

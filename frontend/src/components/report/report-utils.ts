@@ -1,4 +1,4 @@
-import type { MissingEvidence, ParsedMetadata } from '../../api/types';
+import type { AnalystVerdict, MissingEvidence, ParsedMetadata } from '../../api/types';
 
 export const NA = 'Not available';
 export interface SignalStatusInput {
@@ -40,6 +40,21 @@ export function signalStatus(signal: SignalStatusInput): SignalStatus {
   }
   return { key: 'capped', label: 'Checked — cap reached', points: '0 points' };
 }
+export const ANALYST_VERDICTS: { value: AnalystVerdict; label: string }[] = [
+  { value: 'malicious', label: 'Malicious' },
+  { value: 'safe', label: 'Safe' },
+  { value: 'needs_review', label: 'Needs review' },
+];
+
+/**
+ * Wording for the human analyst verdict. Mirrored by `analyst_verdict_label`
+ * in the PDF renderer; keep the two in step. An unset verdict is its own
+ * state, never "safe".
+ */
+export function analystVerdictLabel(value: AnalystVerdict | string | null | undefined): string {
+  return ANALYST_VERDICTS.find((item) => item.value === value)?.label ?? 'Not set';
+}
+
 export const NO_RESULT = 'No matching record';
 
 export function display(value: string | number | null | undefined, fallback = NA): string {

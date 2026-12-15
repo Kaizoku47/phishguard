@@ -927,3 +927,52 @@ deployment would be a new decision: it would need authentication, per-user
 isolation, TLS at the edge, and a review of every control above.
 
 **Tests.** None: documentation only.
+
+## 25. Dated change record — 2026-12-15: human analyst verdict
+
+**Gap.** The report said honestly "This is automated analysis, not a human
+analyst conclusion", and stopped there. That left no place to record the one
+question an analyst actually answers: is this phishing? Without that, a
+reviewed message and an unreviewed one looked the same.
+
+**Decision.** Add one human field, `analyst_verdict`, with three values:
+`malicious`, `safe`, `needs_review`. It is set by a person through
+`PUT /api/v1/emails/{id}/verdict`, stored on `email_evidence`, and shown as
+"Analyst verdict" beside the automated risk score in the web report, in the
+PDF (first page and section 9), and in the report API response. `null` clears
+it. An unknown value is refused with 422; a deleted or unknown evidence id is
+404.
+
+**Why on `email_evidence`, not `analysis_results`.** A re-analysis replaces the
+analysis row. A human decision must survive that and belongs to the evidence
+itself. The report endpoint and the PDF snapshot read the column; nothing in
+`analysis/` reads it.
+
+**Never an input to the score.** The deterministic engine still hashes and
+scores the same bytes the same way. `analysis_results` is not touched by the
+verdict endpoint, and the agent narrative does not receive the verdict, so
+neither the score nor the AI text can change through human input.
+`test_setting_a_verdict_leaves_the_deterministic_result_unchanged` pins score,
+band, signals, intelligence and engine version before and after set, change and
+clear.
+
+**Audit.** Each set or clear writes one `analyst_verdict_set` event in
+`audit_events`, linked to the evidence row, with `detail = {"verdict": value}`
+and `actor = "operator"`. Message content is never copied into the trail.
+
+**Wording.** With no verdict the old note stays: automated analysis, not a
+human conclusion. With a verdict, the web report and PDF say the score and
+findings are automated while the verdict is a recorded human decision that does
+not change the score. "Not set" is its own state and never reads as "safe".
+
+**Migration.** `0004_analyst_verdict` adds the two nullable columns and two
+check constraints (allowed values; verdict and timestamp set together).
+
+**Boundary kept.** Gap 8 (AI narrative) is unchanged: the narrative stays
+fenced behind `narrative_status` and still cannot move the score.
+
+**Tests.** `backend/tests/integration/test_analyst_verdict.py` (score unchanged,
+audit events, refused value, unknown id), `test_report_export.py` (snapshot
+fields, PDF label and note), `test_models.py` (columns, constraints),
+`ReportSections.test.tsx` (label and note), `FullReportPage.test.tsx` (control,
+PUT call, clear, error).
