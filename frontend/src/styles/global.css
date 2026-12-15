@@ -1766,6 +1766,18 @@ button.close-nav {
   opacity: 0.85;
 }
 
+/* A zero-pulse record is evidence, but weak evidence; say so in one word. */
+.intel-weak {
+  padding: 0 6px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-pill);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  font-style: normal;
+  letter-spacing: var(--tracking-wide);
+  text-transform: uppercase;
+}
+
 .severity-badge {
   display: inline-block;
   padding: 1px var(--space-2);

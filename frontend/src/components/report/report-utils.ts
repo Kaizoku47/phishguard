@@ -59,6 +59,34 @@ export function defang(url: string): string {
     .replace(/\./g, '[.]');
 }
 
+export interface IntelEntry {
+  provider?: string | null;
+  reputation?: number | null;
+  pulse_count?: number | null;
+}
+
+export type IntelState = 'hit' | 'no-data' | 'absent';
+
+export const NO_COMMUNITY_DATA = 'No community data';
+export const WEAK_EVIDENCE = 'weak evidence';
+
+/**
+ * Classify one reputation entry for display.
+ *
+ * A zero or missing value is the provider saying nothing, not saying "clean".
+ * Printed as `reputation 0 · pulses 0` a thin record read like a measured
+ * result, so every table uses this one rule: a pulse or a non-zero reputation
+ * is a hit; a present entry with neither is "no community data"; no entry at
+ * all is "no matching record".
+ */
+export function intelState(entry: IntelEntry | null | undefined): IntelState {
+  if (!entry) return 'absent';
+  const pulses = entry.pulse_count ?? 0;
+  const reputation = entry.reputation ?? 0;
+  if (pulses > 0 || reputation !== 0) return 'hit';
+  return 'no-data';
+}
+
 export interface ProviderState {
   label: string;
   detail: string;

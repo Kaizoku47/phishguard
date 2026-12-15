@@ -10,6 +10,7 @@ import {
   UrlAnalysisSection,
 } from './ReportSections';
 import EvidenceIntegritySection from './EvidenceIntegritySection';
+import { intelState } from './report-utils';
 import type { InvestigationBundle, Report } from '../../api/types';
 
 const UUID = '5f5f3b1a-9f2c-4b7e-8c10-2a6d4e0b71c3';
@@ -44,6 +45,22 @@ function bundleFixture(overrides: Partial<InvestigationBundle> = {}): Investigat
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+});
+
+describe('intelState classification', () => {
+  it('treats a zero or missing pulse record as no community data', () => {
+    expect(intelState(undefined)).toBe('absent');
+    expect(intelState(null)).toBe('absent');
+    expect(intelState({ provider: 'otx', reputation: 0, pulse_count: 0 })).toBe('no-data');
+    expect(intelState({ provider: 'otx', reputation: null, pulse_count: null })).toBe('no-data');
+    expect(intelState({ provider: 'otx' })).toBe('no-data');
+  });
+
+  it('treats a pulse or a non-zero reputation as a hit', () => {
+    expect(intelState({ provider: 'otx', reputation: -1, pulse_count: 5 })).toBe('hit');
+    expect(intelState({ provider: 'otx', reputation: 0, pulse_count: 3 })).toBe('hit');
+    expect(intelState({ provider: 'otx', reputation: -2, pulse_count: 0 })).toBe('hit');
+  });
 });
 
 describe('Phase 4.2 detailed report sections', () => {
@@ -242,6 +259,26 @@ describe('Phase 4.2 detailed report sections', () => {
     expect(screen.getByText(/Sender domain is on the provider whitelist/)).toBeTruthy();
   });
 
+  it('shows a zero-pulse domain record as no community data, not as values', () => {
+    const bundle = bundleFixture({
+      metadata: { from_address: 'billing@example.test' },
+      report: reportFixture({
+        intelligence: {
+          domains: { 'example.test': { provider: 'otx', reputation: 0, pulse_count: 0 } },
+          hashes: {},
+          missing: [],
+        },
+      }),
+    });
+    render(<SenderDomainSection bundle={bundle} />);
+
+    expect(screen.getByText('No community data')).toBeTruthy();
+    expect(screen.getByText('weak evidence')).toBeTruthy();
+    expect(screen.queryByText(/reputation 0 · pulses 0/)).toBeNull();
+    // The domain block no longer prints raw zeros as a measured value.
+    expect(screen.queryByText('Pulse count')).toBeNull();
+  });
+
   it('shows URL text, defanged display, host reputation and no anchors', () => {
     const long = `https://sub.example.test/${'a'.repeat(180)}/login`;
     const bundle = bundleFixture({
@@ -265,7 +302,11 @@ describe('Phase 4.2 detailed report sections', () => {
 
     expect(screen.getAllByText(long).length).toBeGreaterThan(0);
     expect(screen.getByText(new RegExp(`hxxps://sub\\[\\.]example\\[\\.]test`))).toBeTruthy();
-    expect(screen.getByText(/reputation 0 · pulses 0/)).toBeTruthy();
+    // A zero record reads as its own state with a weak-evidence note, not as
+    // "reputation 0 · pulses 0".
+    expect(screen.getByText('No community data')).toBeTruthy();
+    expect(screen.getByText('weak evidence')).toBeTruthy();
+    expect(screen.queryByText(/reputation 0 · pulses 0/)).toBeNull();
     // A pulse hit on the link itself is shown next to the link.
     expect(screen.getByText(/reputation -1 · pulses 5/)).toBeTruthy();
     expect(screen.getByText('No matching record')).toBeTruthy();
@@ -308,7 +349,9 @@ describe('Phase 4.2 detailed report sections', () => {
     expect(screen.getByText('application/zip')).toBeTruthy();
     expect(screen.getByText('2.0 KB')).toBeTruthy();
     expect(screen.getByText(sha)).toBeTruthy();
-    expect(screen.getByText(/reputation 0 · pulses 0/)).toBeTruthy();
+    expect(screen.getByText('No community data')).toBeTruthy();
+    expect(screen.getByText('weak evidence')).toBeTruthy();
+    expect(screen.queryByText(/reputation 0 · pulses 0/)).toBeNull();
     expect(screen.getByText(/Attachment is not the type it claims · medium · 12 points/)).toBeTruthy();
     expect(screen.getByText(/not malware scanning/)).toBeTruthy();
   });
@@ -358,7 +401,7 @@ describe('Phase 4.2 detailed report sections', () => {
     expect(screen.getByText(/Zero pulses or null values are not proof of benign status/)).toBeTruthy();
   });
 
-  it('lists URL indicators and marks a zero value as not a clean result', () => {
+  it('lists URL indicators and marks a zero record as no community data', () => {
     const bundle = bundleFixture({
       report: reportFixture({
         intelligence: {
@@ -375,8 +418,13 @@ describe('Phase 4.2 detailed report sections', () => {
     // but no table listed them.
     expect(screen.getByText('URL indicators')).toBeTruthy();
     expect(screen.getByText('http://hit.test/x')).toBeTruthy();
-    // A bare 0 reads like a measurement; each zero carries its own caveat.
-    expect(screen.getAllByText('Zero is not proof of benign status.')).toHaveLength(2);
+    // The zero record gets the shared no-community-data state once, not a bare
+    // 0 in each column; the pulse hit still prints its values.
+    expect(screen.getAllByText('No community data')).toHaveLength(1);
+    expect(screen.getAllByText('weak evidence')).toHaveLength(1);
+    expect(screen.queryByText('Zero is not proof of benign status.')).toBeNull();
+    expect(screen.getByText('-1')).toBeTruthy();
+    expect(screen.getByText('5')).toBeTruthy();
   });
 
   it('preserves evaluated and unevaluated findings without inventing verdicts', () => {

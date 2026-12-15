@@ -9,12 +9,16 @@ import {
   display,
   fileExtension,
   headerValues,
+  intelState,
   NA,
+  NO_COMMUNITY_DATA,
   NO_RESULT,
   NOT_CHECKED,
   providerState,
   senderDomain,
   signalTitle,
+  WEAK_EVIDENCE,
+  type IntelEntry,
 } from './report-utils';
 
 function SectionShell({
@@ -55,6 +59,31 @@ function Field({ label, value, code = false }: { label: string; value: ReactNode
 
 function EmptyLine({ children }: { children: ReactNode }) {
   return <p className="panel-empty">{children}</p>;
+}
+
+/**
+ * One state for a reputation entry the provider has no pulses for.
+ *
+ * A zero is not a clean result and not a score input; it reads as its own
+ * state, with a weak-evidence note, in every place a reputation is shown.
+ */
+function NoCommunityData() {
+  return (
+    <span className="intel-empty">
+      <span className="intel-empty-title">{NO_COMMUNITY_DATA}</span>
+      <span className="intel-empty-detail">
+        <span className="intel-weak">{WEAK_EVIDENCE}</span> — no provider pulses for this indicator. It adds 0 points to the score.
+      </span>
+    </span>
+  );
+}
+
+function HitDetail({ entry }: { entry: IntelEntry }) {
+  return (
+    <span className="intel-detail">
+      reputation {entry.reputation ?? NA} · pulses {entry.pulse_count ?? NA}
+    </span>
+  );
 }
 
 const AUTH_VERIFIED_SIGNALS = new Set(['auth_results_verified', 'dmarc_fail', 'spf_fail', 'dkim_fail']);
@@ -175,8 +204,14 @@ export function SenderDomainSection({ bundle }: { bundle: InvestigationBundle })
         {domainEntry ? (
           <dl className="report-field-grid">
             <Field label="Provider" value={display(domainEntry.provider)} />
-            <Field label="Reputation" value={domainEntry.reputation ?? NA} />
-            <Field label="Pulse count" value={domainEntry.pulse_count ?? 'No value returned'} />
+            {intelState(domainEntry) === 'no-data' ? (
+              <Field label="Community data" value={<NoCommunityData />} />
+            ) : (
+              <>
+                <Field label="Reputation" value={domainEntry.reputation ?? NA} />
+                <Field label="Pulse count" value={domainEntry.pulse_count ?? 'No value returned'} />
+              </>
+            )}
           </dl>
         ) : (
           <EmptyLine>{`No reputation result was returned for ${domain}. This is not a verdict.`}</EmptyLine>
@@ -381,13 +416,15 @@ export function UrlAnalysisSection({ bundle }: { bundle: InvestigationBundle }) 
                     </td>
                     <td><code className="url-host">{host}</code></td>
                     <td>
-                      {entry ? (
-                        <span className="intel-result">
-                          <span className="intel-provider">{display(entry.provider)}</span>
-                          <span className="intel-detail">
-                            reputation {entry.reputation ?? NA} · pulses {entry.pulse_count ?? NA}
+                      {entry && intelState(entry) !== 'absent' ? (
+                        intelState(entry) === 'no-data' ? (
+                          <NoCommunityData />
+                        ) : (
+                          <span className="intel-result">
+                            <span className="intel-provider">{display(entry.provider)}</span>
+                            <HitDetail entry={entry} />
                           </span>
-                        </span>
+                        )
                       ) : (
                         <span className="intel-empty">
                           <span className="intel-empty-title">{NO_RESULT}</span>
@@ -455,7 +492,13 @@ export function AttachmentAnalysisSection({ bundle }: { bundle: InvestigationBun
                     <td>{formatBytes(item.size_bytes)}</td>
                     <td>{item.sha256 ? <code>{item.sha256}</code> : 'Digest unavailable — decoding failed'}</td>
                     <td>{item.decode_ok ? 'Yes' : 'No'}</td>
-                    <td>{entry ? `${display(entry.provider)} · reputation ${entry.reputation ?? NA} · pulses ${entry.pulse_count ?? NA}` : `${NO_RESULT} — not a malware verdict`}</td>
+                    <td>
+                      {!entry
+                        ? `${NO_RESULT} — not a malware verdict`
+                        : intelState(entry) === 'no-data'
+                          ? <NoCommunityData />
+                          : `${display(entry.provider)} · reputation ${entry.reputation ?? NA} · pulses ${entry.pulse_count ?? NA}`}
+                    </td>
                   </tr>
                 );
               })}
@@ -522,8 +565,14 @@ export function ThreatIntelligenceSection({ bundle }: { bundle: InvestigationBun
                 <tr key={indicator}>
                   <td><code>{indicator}</code></td>
                   <td>{display(entry.provider)}</td>
-                  <td>{value(entry.reputation)}</td>
-                  <td>{value(entry.pulse_count)}</td>
+                  {intelState(entry) === 'no-data' ? (
+                    <td colSpan={2}><NoCommunityData /></td>
+                  ) : (
+                    <>
+                      <td>{value(entry.reputation)}</td>
+                      <td>{value(entry.pulse_count)}</td>
+                    </>
+                  )}
                 </tr>
               ))}
             </tbody>
