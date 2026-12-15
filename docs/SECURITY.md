@@ -6,9 +6,12 @@
 > Authoritative design: `PHISHGUARD-Milestone-2.3-Architecture-Design-Revision-5.2.2.md`.
 > This file's original Redis/worker-era wording is historical where it conflicts
 > with Revision 5.2.2 §3.3: the deployed model is one process and one worker.
-> Production TLS, HSTS at the termination layer and enforcing CSP are not
-> implemented here and remain deployment responsibilities. Application container
-> images and image scanning are deferred.
+> **Scope: local-only.** The supported deployment is one operator on one
+> machine: the API binds to `127.0.0.1`, the browser runs on the same host and
+> PostgreSQL is a local service. Hosting is not planned. TLS termination, HSTS
+> and a reverse proxy are therefore not gaps to close here; a hosted deployment
+> would own them and would need its own review. Application container images and
+> image scanning are deferred for the same reason.
 
 ## Contents
 
@@ -58,6 +61,8 @@ application authentication is safe only for this trusted local deployment. A
 LAN, public network or reverse-proxy deployment is outside the default security
 model and needs a separate review with appropriate access controls. Local users
 are responsible for operating-system access control and host protection.
+Hosting is not planned: the local model is the product, not a first step toward
+a hosted one.
 
 **Local request guard.** The API does not rely on CORS response headers for
 request rejection. A central guard validates the real `Host` header against the
@@ -310,16 +315,15 @@ superuser and no public network exposure.
   version in a comment. A hygiene check in CI enforces the pin.
 - Secret scanning runs on every push and pull request.
 - Dependency auditing is active where manifests exist. Backend CI runs
-  `pip-audit` on the exact installed closure; `npm audit` is defined in the
-  frontend CI job and is blocked only by frontend Git delivery (F-02).
+  `pip-audit` on the exact installed closure; `npm audit` runs in the frontend
+  CI job.
   `pip-audit` skips the local `phishguard-backend` distribution because it is
   not published on PyPI; the third-party closure only is audited.
 - Container scanning is not implemented. No application Dockerfile exists;
   `docker-compose.yml` provides only the local PostgreSQL service. Container
   hardening and scanning are deferred under Revision 5.2.2 §16.9.
 - Dependabot is enabled for GitHub Actions, pip, npm and the committed Docker
-  Compose manifest. The npm entry reports an explicit warning until the frontend
-  is delivered through Git (F-02); it does not claim frontend acceptance.
+  Compose manifest. The npm entry covers the tracked `frontend/package.json`.
 
 ## 12. Container hardening
 

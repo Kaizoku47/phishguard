@@ -11,6 +11,13 @@ message as evidence, parses it safely, scores it with a **deterministic** engine
 and explains the result in plain language. An optional AI narrative is
 supplementary and can never change the verdict.
 
+PHISHGUARD is a **local, single-user tool**. It runs on the operator's machine,
+the API binds to `127.0.0.1`, and there is no login or tenant model. Hosting is
+not planned: the code is deployable, but a hosted deployment is a separate
+decision with its own security review. Do not add hosting features (TLS
+termination, reverse-proxy support, accounts, multi-tenancy) unless the owner
+asks for them.
+
 Two ways a message gets in:
 
 1. **Upload** — a browser uploads one raw `.eml` file.
