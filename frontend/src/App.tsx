@@ -238,6 +238,9 @@ function App() {
         if (xhr.status === 201 && typeof body.id === 'string') {
           setPhase('success');
           setMessage('Upload accepted. Retrieving the investigation report…');
+          // The new message is already stored, so the history list must reload to
+          // show it. Without this it stays stale until the Refresh button is used.
+          setLookupKey((value) => value + 1);
           void report.load(body.id);
           return;
         }

@@ -238,6 +238,59 @@ describe('PHISHGUARD Pass 1.1.1 frontend corrections', () => {
     ).toBe(true);
   });
 
+  it('refreshes the report history after a successful upload', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/v1/emails?')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ items: [], total: 0, limit: 10, offset: 0 }),
+        } as Response;
+      }
+      if (url.endsWith('/report')) {
+        // A complete payload: the report card reads `signals.filter`, so an empty
+        // object throws after the state settles and Vitest reports it as unhandled.
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            email_id: UUID,
+            score: 0,
+            risk_band: 'low',
+            signals: [],
+            missing_evidence: [],
+            intelligence: { domains: {}, hashes: {}, missing: [] },
+            narrative: null,
+            narrative_status: 'disabled',
+            narrative_reason: null,
+            engine_version: '1.0.0',
+            created_at: '2026-11-16T10:25:00Z',
+          }),
+        } as Response;
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const listCalls = () =>
+      fetchMock.mock.calls.filter((call) => String(call[0]).includes('/api/v1/emails?')).length;
+    const { container } = renderApp();
+    await waitFor(() => expect(listCalls()).toBe(1));
+
+    selectFile(container, makeEml());
+    fireEvent.click(startButton());
+    const xhr = MockXHR.instances[0];
+    xhr.status = 201;
+    xhr.responseText = JSON.stringify({ id: UUID, status: 'parsed' });
+
+    act(() => {
+      xhr.onload?.();
+    });
+
+    // The upload already stored the message; the list must reload without Refresh.
+    await waitFor(() => expect(listCalls()).toBe(2));
+  });
+
   it('resets state and aborts an in-flight request', () => {
     const { container } = renderApp();
     selectFile(container, makeEml());
