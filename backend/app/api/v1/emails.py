@@ -6,16 +6,18 @@ The report endpoint A10 is implemented in ``app/api/v1/analysis.py``.
 
 from __future__ import annotations
 
-from typing import Any
+from datetime import UTC, datetime
+from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, select
 
 from app.api.dependencies import SessionFactoryDep, SettingsDep
 from app.core.exceptions import NotFoundError, ParsingNotCompleteError, UnsupportedMediaTypeError
-from app.models import AnalysisResult, EmailEvidence, ParsedEmail
+from app.models import AnalysisResult, AuditEvent, EmailEvidence, ParsedEmail
+from app.models.audit_event import EVENT_ANALYST_VERDICT_SET
 from app.models.email_evidence import (
     SOURCE_UPLOAD,
     STATUS_DELETED,
@@ -85,6 +87,20 @@ class EmailListResponse(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class AnalystVerdictRequest(BaseModel):
+    """A human decision. ``null`` clears it; unknown keys are refused."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    verdict: Literal["malicious", "safe", "needs_review"] | None
+
+
+class AnalystVerdictResponse(BaseModel):
+    email_id: UUID
+    analyst_verdict: str | None = None
+    analyst_verdict_at: str | None = None
 
 
 class EmailStatusResponse(BaseModel):
@@ -353,6 +369,42 @@ async def analyze_email(
         status="analysed",
         score=result.score,
         risk_band=result.risk_band,
+    )
+
+
+@router.put("/emails/{email_id}/verdict", response_model=AnalystVerdictResponse)
+async def set_analyst_verdict(
+    email_id: UUID,
+    payload: AnalystVerdictRequest,
+    session_factory: SessionFactoryDep,
+) -> AnalystVerdictResponse:
+    """Record a human analyst verdict on one evidence row.
+
+    The value is stored on ``email_evidence`` and the scoring engine never
+    reads it, so the automated score stays deterministic whatever a person
+    records here. ``analysis_results`` is not touched. Every set or clear
+    writes one audit event with the new value only; message content is never
+    copied into the trail.
+    """
+    async with session_factory() as session, session.begin():
+        evidence = await session.scalar(select(EmailEvidence).where(EmailEvidence.id == email_id))
+        if evidence is None or evidence.status == STATUS_DELETED:
+            raise NotFoundError
+        recorded_at = datetime.now(UTC) if payload.verdict is not None else None
+        evidence.analyst_verdict = payload.verdict
+        evidence.analyst_verdict_at = recorded_at
+        session.add(
+            AuditEvent(
+                event_type=EVENT_ANALYST_VERDICT_SET,
+                email_evidence_id=evidence.id,
+                detail={"verdict": payload.verdict},
+                actor="operator",
+            )
+        )
+    return AnalystVerdictResponse(
+        email_id=email_id,
+        analyst_verdict=payload.verdict,
+        analyst_verdict_at=_iso(recorded_at),
     )
 
 

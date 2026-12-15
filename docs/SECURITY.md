@@ -243,6 +243,11 @@ The agent is treated as a potentially manipulable component with no trust.
   effect outside the investigation.
 - **No authority over the verdict.** The agent cannot change the score. It
   explains and expands, and a human decides.
+- **The human verdict stays separate.** The analyst verdict (`malicious`,
+  `safe`, `needs_review`) is stored on `email_evidence`, never read by the
+  deterministic engine and never passed to the agent. Setting or clearing it
+  does not change `analysis_results`, and each change writes one
+  `analyst_verdict_set` audit event with the new value only.
 - **Narrow write path.** The agent writes only `narrative`, `narrative_status`
   and `narrative_reason` through one row-scoped SQL update. Persistent per-step
   audit storage is a later milestone.

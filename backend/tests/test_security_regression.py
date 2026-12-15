@@ -70,7 +70,14 @@ def test_exactly_six_domain_tables_in_metadata() -> None:
 def test_no_new_migration_was_added() -> None:
     versions = Path(__file__).parents[1] / "alembic" / "versions"
     names = sorted(path.name for path in versions.glob("*.py") if not path.name.startswith("__"))
-    assert names == ["0001_baseline.py", "0002_email_ingestion.py", "0003_mailbox_ingestion.py"]
+    # 0004 adds two nullable human-verdict columns to email_evidence only:
+    # no new table and no change to the automated result.
+    assert names == [
+        "0001_baseline.py",
+        "0002_email_ingestion.py",
+        "0003_mailbox_ingestion.py",
+        "0004_analyst_verdict.py",
+    ]
 
 
 def test_seven_tool_allowlist_is_unchanged() -> None:

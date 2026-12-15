@@ -94,6 +94,8 @@ def test_email_evidence_columns() -> None:
         "failure_reason",
         "deleted_at",
         "source",
+        "analyst_verdict",
+        "analyst_verdict_at",
     }
     assert columns["sha256"].nullable is False
     assert columns["size_bytes"].nullable is False
@@ -106,6 +108,8 @@ def test_email_evidence_columns() -> None:
     assert columns["limit_exceeded"].nullable is True
     assert columns["failure_reason"].nullable is True
     assert columns["deleted_at"].nullable is True
+    assert columns["analyst_verdict"].nullable is True
+    assert columns["analyst_verdict_at"].nullable is True
     assert "CHAR" in str(columns["sha256"].type).upper()
 
 
@@ -287,6 +291,8 @@ def test_check_constraints_exist_with_the_approved_names() -> None:
             "ck_email_evidence_status",
             "ck_email_evidence_deleted_state",
             "ck_email_evidence_source",
+            "ck_email_evidence_analyst_verdict",
+            "ck_email_evidence_analyst_verdict_state",
         },
         EmailAttachment: {
             "ck_email_attachments_digest_state",
@@ -322,6 +328,9 @@ def test_check_constraint_text() -> None:
     assert "parse_failed" in evidence["ck_email_evidence_status"]
     assert "deleted" in evidence["ck_email_evidence_status"]
     assert "deleted_at IS NOT NULL" in evidence["ck_email_evidence_deleted_state"]
+    assert "malicious" in evidence["ck_email_evidence_analyst_verdict"]
+    assert "needs_review" in evidence["ck_email_evidence_analyst_verdict"]
+    assert "analyst_verdict_at IS NOT NULL" in evidence["ck_email_evidence_analyst_verdict_state"]
 
     attachments = texts(EmailAttachment)
     # Q-2: the digest and the decode flag can never disagree.
