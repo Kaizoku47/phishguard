@@ -1,8 +1,7 @@
 import { useEffect, useRef, useState, type ChangeEvent, type DragEvent, type ReactNode } from 'react';
-import { API_BASE, kindForStatus } from './api/client';
+import { API_BASE, kindForStatus, setMailboxFolder as setMailboxFolderName } from './api/client';
 import {
   Activity,
-  AlertTriangle,
   CheckCircle2,
   Cpu,
   FileText,
@@ -10,6 +9,7 @@ import {
   LayoutDashboard,
   LoaderCircle,
   ChevronDown,
+  Globe,
   LockKeyhole,
   Mail,
   Menu,
@@ -24,13 +24,19 @@ import {
 } from 'lucide-react';
 import MailboxInbox from './components/report/MailboxInbox';
 import MailboxConnection from './components/report/MailboxConnection';
+import ModelPicker from './components/ModelPicker';
+import type { MailboxStatus } from './api/types';
 import LandingPage from './components/report/LandingPage';
 import { useRoute } from './hooks/useRoute';
 import FullReportPage from './components/report/FullReportPage';
-import InvestigationReportCard from './components/report/InvestigationReportCard';
+import WebsitePage from './components/report/WebsitePage';
+import SettingsPage from './components/settings/SettingsPage';
+import InvestigationReportCard, { type CardStage } from './components/report/InvestigationReportCard';
 import { useInvestigationReport } from './hooks/useInvestigationReport';
+import { useInvestigationProgress } from './hooks/useInvestigationProgress';
 import { formatBytes } from './utils/format';
-import { safeApiMessage } from './utils/api-messages';
+import { logTechnicalError, safeApiMessage } from './utils/api-messages';
+import ErrorMessage from './components/ErrorMessage';
 
 type Phase = 'idle' | 'uploading' | 'analyzing' | 'success' | 'error';
 
@@ -42,6 +48,27 @@ export { API_BASE };
 // Architecture Revision 5.2.2 §10.2. The backend remains authoritative.
 export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const MAX_UPLOAD_LABEL = '10 MiB';
+
+/** How long the inbox keeps asking for mail after a folder switch.
+ *
+ * The poller collects in the background, ten messages per cycle, so a fresh
+ * folder fills up over several seconds. Polling briefly keeps the list in step
+ * with that instead of leaving the operator to reload the page.
+ */
+const FOLDER_SETTLE_INTERVAL_MS = 3000;
+const FOLDER_SETTLE_TICKS = 10;
+
+/** Random key the upload request uses so the UI can poll its live stage. */
+function newProgressKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (char) => {
+    const value = Math.floor(Math.random() * 16);
+    const digit = char === 'x' ? value : (value & 0x3) | 0x8;
+    return digit.toString(16);
+  });
+}
 
 function Chip({ icon, children, tone = 'neutral' }: { icon: ReactNode; children: ReactNode; tone?: ChipTone }) {
   return (
@@ -55,6 +82,8 @@ function Chip({ icon, children, tone = 'neutral' }: { icon: ReactNode; children:
 function App() {
   const [file, setFile] = useState<File | null>(null);
   const [phase, setPhase] = useState<Phase>('idle');
+  const [uploadProgressKey, setUploadProgressKey] = useState<string | null>(null);
+  const uploadStage = useInvestigationProgress(uploadProgressKey);
   const [progress, setProgress] = useState(0);
   const [message, setMessage] = useState('');
   const [dragActive, setDragActive] = useState(false);
@@ -64,6 +93,68 @@ function App() {
   const [navCollapsed, setNavCollapsed] = useState(false);
   const [isMobile, setIsMobile] = useState(false);
   const [lookupKey, setLookupKey] = useState(0);
+  // The resumed connection state, reported by the connection card. Collected
+  // mail is only meaningful once a mailbox is actually connected; a passing
+  // credential test proves the login works, it does not collect anything.
+  const [mailboxConnected, setMailboxConnected] = useState(false);
+  // The folder currently being listed. The inbox owns the picker; the
+  // connection card owns the list of folders.
+  const [mailboxFolders, setMailboxFolderList] = useState<string[]>([]);
+  const [activeMailboxFolder, setActiveMailboxFolder] = useState<string | null>(null);
+  // The settle poll after a folder switch. Kept in a ref so leaving the page
+  // can stop it instead of polling a component that is no longer there.
+  const folderSettleTimer = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (folderSettleTimer.current !== null) {
+        window.clearInterval(folderSettleTimer.current);
+      }
+    },
+    [],
+  );
+
+  // Changing folder from the inbox saves it on the server, then reloads the
+  // list, because the new folder holds different mail.
+  async function changeMailboxFolder(folder: string) {
+    const previous = activeMailboxFolder;
+    if (folder === previous) return;
+    // Switch the inbox at once so the skeleton appears while the save call is
+    // in flight. Waiting for the server here left the old folder on screen.
+    setActiveMailboxFolder(folder);
+    setLookupKey((value) => value + 1);
+    try {
+      const updated = await setMailboxFolderName(folder);
+      const saved = updated.folder ?? folder;
+      if (saved !== folder) {
+        setActiveMailboxFolder(saved);
+        setLookupKey((value) => value + 1);
+      }
+      // The poller collects in the background, a batch at a time, so the first
+      // fetch after a switch can still be empty. Keep asking for a while: the
+      // operator should not have to reload the browser to see the mail arrive.
+      let ticks = 0;
+      if (folderSettleTimer.current !== null) {
+        window.clearInterval(folderSettleTimer.current);
+      }
+      folderSettleTimer.current = window.setInterval(() => {
+        ticks += 1;
+        setLookupKey((value) => value + 1);
+        if (ticks >= FOLDER_SETTLE_TICKS && folderSettleTimer.current !== null) {
+          window.clearInterval(folderSettleTimer.current);
+          folderSettleTimer.current = null;
+        }
+      }, FOLDER_SETTLE_INTERVAL_MS);
+    } catch {
+      // The save failed, so the mailbox still collects the old folder. Put the
+      // list back on it; the connection card shows the failed state.
+      setActiveMailboxFolder(previous);
+      setLookupKey((value) => value + 1);
+    }
+  }
+  // The whole status, so the inbox panel can stay on the page and say why it is
+  // not collecting rather than vanishing when something is wrong.
+  const [mailboxStatus, setMailboxStatus] = useState<MailboxStatus | null>(null);
   const [route, navigate] = useRoute();
   const [investigateOpen, setInvestigateOpen] = useState(false);
   // Desktop rail only: a labeled panel beside the Investigate icon. Hover with
@@ -125,7 +216,7 @@ function App() {
   // visible. A deliberate collapse by the operator is preserved: this only
   // reacts to route changes.
   useEffect(() => {
-    if (route === 'upload' || route === 'mailbox') setInvestigateOpen(true);
+    if (route === 'upload' || route === 'mailbox' || route === 'website') setInvestigateOpen(true);
   }, [route]);
 
   const busy = phase === 'uploading' || phase === 'analyzing';
@@ -200,6 +291,7 @@ function App() {
     if (fileInput.current) fileInput.current.value = '';
     setFile(null);
     setPhase('idle');
+    setUploadProgressKey(null);
     setProgress(0);
     setMessage('');
     report.reset();
@@ -214,6 +306,8 @@ function App() {
     uploadSettled.current = false;
     uploadCancelled.current = false;
     setPhase('uploading');
+    const progressKey = newProgressKey();
+    setUploadProgressKey(progressKey);
     setProgress(0);
     setMessage('');
     report.reset();
@@ -233,6 +327,8 @@ function App() {
       if (!mounted.current || uploadSettled.current) return;
       uploadSettled.current = true;
       if (request.current === xhr) request.current = null;
+      setUploadProgressKey(null);
+      let detail: string | null = null;
       try {
         const body = JSON.parse(xhr.responseText) as Record<string, unknown>;
         if (xhr.status === 201 && typeof body.id === 'string') {
@@ -244,17 +340,21 @@ function App() {
           void report.load(body.id);
           return;
         }
+        if (typeof body.detail === 'string') detail = body.detail;
       } catch {
         // Fall through to the safe status-based message below.
       }
       setPhase('error');
-      setMessage(safeApiMessage(xhr.status, kindForStatus(xhr.status)));
+      logTechnicalError(`upload returned status ${xhr.status}`, xhr.responseText);
+      setMessage(safeApiMessage(xhr.status, kindForStatus(xhr.status), detail));
     };
     xhr.onerror = () => {
       if (!mounted.current || uploadSettled.current) return;
       uploadSettled.current = true;
       if (request.current === xhr) request.current = null;
+      setUploadProgressKey(null);
       setPhase('error');
+      logTechnicalError('upload failed: network error');
       setMessage(safeApiMessage(null, 'network'));
     };
     xhr.onabort = () => {
@@ -265,12 +365,14 @@ function App() {
       }
       if (uploadSettled.current) return;
       uploadSettled.current = true;
+      setUploadProgressKey(null);
       setPhase('idle');
       setMessage('Upload cancelled.');
     };
 
     xhr.open('POST', `${API_BASE}/api/v1/emails`);
     xhr.setRequestHeader('Content-Type', 'message/rfc822');
+    xhr.setRequestHeader('X-Investigation-Progress', progressKey);
     xhr.send(file);
   }
 
@@ -299,7 +401,7 @@ function App() {
   // a message in. Collapsed it is still clickable: the first click opens it.
   // The parent is "current" whenever one of its children is the open page, and
   // the flyout's open state does not make it look like the current page.
-  const investigateCurrent = route === 'upload' || route === 'mailbox';
+  const investigateCurrent = route === 'upload' || route === 'mailbox' || route === 'website';
 
   const investigateChildren = [
     {
@@ -313,21 +415,29 @@ function App() {
       icon: <Mail aria-hidden="true" size={16} />,
     },
   ];
+  // Each source tab owns its own sub-list. The Website tab must not show the
+  // email-only entries, and its own entry carries the active state.
+  const visibleInvestigateChildren =
+    route === 'website'
+      ? [
+          {
+            label: 'Website check',
+            route: 'website' as const,
+            icon: <Globe aria-hidden="true" size={16} />,
+          },
+        ]
+      : investigateChildren;
 
   const secondaryNav = [
     {
-      label: 'Report',
-      icon: <ScrollText aria-hidden="true" size={18} />,
-      active: false,
-      disabled: report.state.status !== 'loaded',
-      onClick: scrollToReport,
-    },
-    {
       label: 'Settings',
       icon: <Settings2 aria-hidden="true" size={18} />,
-      active: false,
-      disabled: true,
-      onClick: () => {},
+      active: route === 'settings',
+      disabled: false,
+      onClick: () => {
+        navigate('settings');
+        setNavOpen(false);
+      },
     },
   ];
 
@@ -346,10 +456,20 @@ function App() {
       >
         <aside className={`sidebar${navOpen ? ' is-open' : ''}`} aria-label="Primary navigation">
           <div className="brand">
-            <span className="brand-mark">
-              <ShieldCheck aria-hidden="true" size={21} />
-            </span>
-            <div className="brand-name nav-text">PHISHGUARD</div>
+            <button
+              type="button"
+              className="brand-home"
+              onClick={() => {
+                navigate('home');
+                setNavOpen(false);
+              }}
+              aria-label="PHISHGUARD home"
+            >
+              <span className="brand-mark" aria-hidden="true">
+                <ShieldCheck aria-hidden="true" size={21} />
+              </span>
+              <span className="brand-name nav-text">PHISHGUARD</span>
+            </button>
             <button
               type="button"
               className="icon-button close-nav"
@@ -402,29 +522,61 @@ function App() {
                   />
                 </button>
                 {investigateOpen && !railCollapsed && (
-                  <ul className="nav-sublist" id="investigate-subnav">
-                    {investigateChildren.map((child) => {
-                      const selected = route === child.route;
-                      return (
-                        <li key={child.route}>
-                          <button
-                            type="button"
-                            className={`nav-item nav-item--sub${selected ? ' active' : ''}`}
-                            aria-current={selected ? 'page' : undefined}
-                            onClick={() => {
-                              navigate(child.route);
-                              setNavOpen(false);
-                            }}
-                          >
-                            {child.icon}
-                            <span className="nav-sub-text">
-                              {child.label}
-                            </span>
-                          </button>
-                        </li>
-                      );
-                    })}
-                  </ul>
+                  <div className="nav-subnav" id="investigate-subnav">
+                    {/* Email / Website split. Each tab navigates to its own
+                        scanner page; the email children stay under Email. */}
+                    <div className="nav-mode-switch" role="tablist" aria-label="Investigate source">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={route !== 'website'}
+                        className={`nav-mode${route !== 'website' ? ' is-active' : ''}`}
+                        onClick={() => {
+                          navigate('upload');
+                          setNavOpen(false);
+                        }}
+                      >
+                        <Mail aria-hidden="true" size={13} />
+                        Email
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={route === 'website'}
+                        className={`nav-mode${route === 'website' ? ' is-active' : ''}`}
+                        onClick={() => {
+                          navigate('website');
+                          setNavOpen(false);
+                        }}
+                      >
+                        <Globe aria-hidden="true" size={13} />
+                        Website
+                      </button>
+                    </div>
+                    <ul className="nav-sublist">
+                      {visibleInvestigateChildren.map((child) => {
+                        const selected = route === child.route;
+                        return (
+                          <li key={child.route}>
+                            <button
+                              type="button"
+                              className={`nav-item nav-item--sub${selected ? ' active' : ''}`}
+                              aria-current={selected ? 'page' : undefined}
+                              onClick={() => {
+                                navigate(child.route);
+                                setNavOpen(false);
+                              }}
+                            >
+                              {child.icon}
+                              <span className="nav-sub-text">
+                                {child.label}
+                              </span>
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
                 )}
                   {railCollapsed && flyoutOpen && (
                     <div
@@ -440,27 +592,50 @@ function App() {
                       }}
                     >
                       <p className="nav-flyout__title">Investigate</p>
+                      {route !== 'website' && (
+                        <>
+                          <p className="nav-flyout__sub">Email</p>
+                          <ul className="nav-flyout__list">
+                            {investigateChildren.map((child) => {
+                              const selected = route === child.route;
+                              return (
+                                <li key={child.route}>
+                                  <button
+                                    type="button"
+                                    className={`nav-flyout__item${selected ? ' is-active' : ''}`}
+                                    aria-current={selected ? 'page' : undefined}
+                                    onClick={() => {
+                                      navigate(child.route);
+                                      setNavOpen(false);
+                                      closeFlyout();
+                                    }}
+                                  >
+                                    {child.icon}
+                                    {child.label}
+                                  </button>
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        </>
+                      )}
+                      <p className="nav-flyout__sub">Website</p>
                       <ul className="nav-flyout__list">
-                        {investigateChildren.map((child) => {
-                          const selected = route === child.route;
-                          return (
-                            <li key={child.route}>
-                              <button
-                                type="button"
-                                className={`nav-flyout__item${selected ? ' is-active' : ''}`}
-                                aria-current={selected ? 'page' : undefined}
-                                onClick={() => {
-                                  navigate(child.route);
-                                  setNavOpen(false);
-                                  closeFlyout();
-                                }}
-                              >
-                                {child.icon}
-                                {child.label}
-                              </button>
-                            </li>
-                          );
-                        })}
+                        <li>
+                          <button
+                            type="button"
+                            className={`nav-flyout__item${route === 'website' ? ' is-active' : ''}`}
+                            aria-current={route === 'website' ? 'page' : undefined}
+                            onClick={() => {
+                              navigate('website');
+                              setNavOpen(false);
+                              closeFlyout();
+                            }}
+                          >
+                            <Globe aria-hidden="true" size={16} />
+                            Website check
+                          </button>
+                        </li>
                       </ul>
                     </div>
                   )}
@@ -507,7 +682,7 @@ function App() {
               <Chip tone="neutral" icon={<LockKeyhole aria-hidden="true" size={13} />}>
                 Local API
               </Chip>
-              {busy && (
+              {route === 'upload' && busy && (
                 <Chip tone="busy" icon={<span className="live-dot live-dot--pulse" aria-hidden="true" />}>
                   {phase === 'uploading' ? 'Uploading' : 'Awaiting server'}
                 </Chip>
@@ -521,7 +696,7 @@ function App() {
           </header>
 
           <main className="workspace">
-            <div className="command-header" hidden={route === 'home'}>
+            <div className="command-header" hidden={route === 'home' || route === 'settings' || route === 'website'}>
               <div>
                 <p className="command-kicker">
                   {route === 'mailbox' ? (
@@ -554,8 +729,10 @@ function App() {
             </div>
 
             {route === 'home' && <LandingPage onNavigate={navigate} />}
+            {route === 'settings' && <SettingsPage />}
+            {route === 'website' && <WebsitePage />}
 
-            <div className="workspace-grid" hidden={route === 'home'}>
+            <div className="workspace-grid" hidden={route === 'home' || route === 'settings' || route === 'website'}>
               <section
                 className="surface surface--upload enter"
                 aria-busy={busy}
@@ -674,26 +851,27 @@ function App() {
                   </div>
                 )}
 
-                {message && (
-                  <div
-                    className={`feedback ${phase === 'error' || reportRetrievalFailed ? 'feedback--error' : 'feedback--success'}`}
-                    role={phase === 'error' || reportRetrievalFailed ? 'alert' : 'status'}
-                    aria-live="polite"
-                  >
-                    {phase === 'error' || reportRetrievalFailed ? <AlertTriangle aria-hidden="true" size={17} /> : <CheckCircle2 aria-hidden="true" size={17} />}
+                {message && (phase === 'error' || reportRetrievalFailed ? (
+                  <ErrorMessage
+                    title={reportRetrievalFailed ? 'Investigation unavailable' : 'Request failed'}
+                    message={displayMessage}
+                  />
+                ) : (
+                  <div className="feedback feedback--success" role="status" aria-live="polite">
+                    <CheckCircle2 aria-hidden="true" size={17} />
                     <div>
-                      <strong>{phase === 'error' || reportRetrievalFailed ? 'Request failed' : 'Status'}</strong>
+                      <strong>Status</strong>
                       <p>{displayMessage}</p>
                     </div>
                   </div>
-                )}
+                ))}
               </section>
 
               {/* Rendered only in mailbox mode: mounting it would fire the
                   status and list requests on an untouched page. */}
               {route === 'mailbox' && (
               <section
-                className="surface surface--mount enter"
+                className="surface surface--mount surface--connect enter"
                 aria-labelledby="mailbox-title"
               >
                 <div className="surface-head">
@@ -704,18 +882,45 @@ function App() {
                   <span className="surface-icon"><Mail aria-hidden="true" size={17} /></span>
                 </div>
 
-                <MailboxConnection onChanged={() => setLookupKey((value) => value + 1)} />
+                <MailboxConnection
+                  onChanged={() => setLookupKey((value) => value + 1)}
+                  onStatusChange={setMailboxConnected}
+                  onStatus={setMailboxStatus}
+                  refreshKey={lookupKey}
+                  onFoldersChange={(folders, current) => {
+                    // Only fill in the folder on first load. Re-applying the
+                    // server value on every poll reset the picker while the
+                    // operator was choosing a folder.
+                    setMailboxFolderList((previous) =>
+                      previous.length === folders.length &&
+                      previous.every((name, index) => name === folders[index])
+                        ? previous
+                        : folders,
+                    );
+                    setActiveMailboxFolder((previous) => previous ?? current);
+                  }}
+                />
               </section>
               )}
 
               {/* The report state survives a route change, so gate on the current
                   route: without this, a result from the upload page stays visible
                   on the mailbox page and vice versa. */}
-              {route !== 'home' && (
+              {(route === 'upload' || route === 'mailbox') && (
               <div className="report-slot" ref={reportHostRef}>
               <InvestigationReportCard
                 reportState={report.state}
-                uploadBusy={busy}
+                source={route === 'mailbox' ? 'mailbox' : 'upload'}
+                uploadBusy={route === 'upload' && busy}
+                processingStage={
+                  (route === 'upload' && phase === 'uploading'
+                    ? 'uploading'
+                    : route === 'upload' && busy
+                      ? uploadStage
+                      : report.state.status === 'loading'
+                        ? report.state.stage ?? null
+                        : null) as CardStage | null
+                }
                 onViewFullReport={() => {
                   setFullReportOpen(true);
                 }}
@@ -723,8 +928,21 @@ function App() {
                   if (report.state.status === 'error') void report.load(report.state.uuid);
                 }}
                 onCancel={report.cancel}
+                onVerdictSaved={() => {
+                  if (report.state.status === 'loaded') void report.load(report.state.uuid);
+                  // The inbox row shows the label too, so reload the list.
+                  setLookupKey((value) => value + 1);
+                }}
               />
               </div>
+              )}
+
+              {/* Below the report card: the provider and model in use for the
+                  next investigation. */}
+              {(route === 'upload' || route === 'mailbox') && (
+                <ModelPicker
+                  disabled={route === 'upload' ? busy : report.state.status === 'loading'}
+                />
               )}
 
               {/* Uploads are this page's own history: mailbox mail is listed on
@@ -747,8 +965,24 @@ function App() {
                   refreshKey={lookupKey}
                   disabled={busy || report.state.status === 'loading'}
                   onInvestigate={(uuid) => {
-                    void report.investigate(uuid).then(() => scrollToReport());
+                    // Investigating creates the score, so the row must reload after
+                    // it finishes; otherwise it stays "Not investigated" until
+                    // the browser refreshes.
+                    void report.investigate(uuid).then(() => {
+                      setLookupKey((value) => value + 1);
+                      scrollToReport();
+                    });
                   }}
+                  onOpenReport={(uuid) => {
+                    void report.load(uuid).then(() => scrollToReport());
+                  }}
+                  onViewReport={(uuid) => {
+                    if (report.state.status !== 'loaded' || report.state.uuid !== uuid) {
+                      void report.load(uuid);
+                    }
+                    setFullReportOpen(true);
+                  }}
+                  activeUuid={report.state.status === 'idle' ? null : report.state.uuid}
                   investigatingUuid={
                     report.state.status === 'loading' ? report.state.uuid : null
                   }
@@ -757,7 +991,10 @@ function App() {
               )}
 
               {/* Full-width row beneath the connection and report cards. It
-                  only lists evidence; investigation starts per message. */}
+                  only lists evidence; investigation starts per message.
+                  It stays rendered when collection is not working: hiding it
+                  left the operator with no panel and no reason, which is what
+                  this state exists to fix. */}
               {route === 'mailbox' && (
               <section
                 className="surface surface--mount surface--full enter"
@@ -766,25 +1003,60 @@ function App() {
                 <div className="surface-head">
                   <div>
                     <h3 className="surface-title" id="mailbox-inbox-title">Mailbox inbox</h3>
-                    <p className="surface-sub">Mail collected from the connected mailbox · newest first</p>
+                    <p className="surface-sub">
+                      {mailboxConnected
+                        ? 'Mail collected from the connected mailbox · newest first'
+                        : 'Nothing is being collected right now'}
+                    </p>
                   </div>
                   <span className="surface-icon"><Inbox aria-hidden="true" size={17} /></span>
                 </div>
 
-                <MailboxInbox
-                  source="mailbox"
-                  refreshKey={lookupKey}
-                  disabled={busy || report.state.status === 'loading'}
-                  onInvestigate={(uuid) => {
-                    // Collection does not investigate, so this is the action that
-                    // produces the score. The report endpoint is read afterwards,
-                    // and the card is brought into view so the result is visible.
-                    void report.investigate(uuid).then(() => scrollToReport());
-                  }}
-                  investigatingUuid={
-                    report.state.status === 'loading' ? report.state.uuid : null
-                  }
-                />
+                {mailboxConnected ? (
+                  <MailboxInbox
+                    source="mailbox"
+                    refreshKey={lookupKey}
+                    folder={activeMailboxFolder}
+                    folderOptions={mailboxFolders}
+                    onFolderChange={(folder) => void changeMailboxFolder(folder)}
+                    disabled={report.state.status === 'loading'}
+                    onInvestigate={(uuid) => {
+                      // Collection does not investigate, so this is the action that
+                      // produces the score. The report endpoint is read afterwards,
+                      // and the card is brought into view so the result is visible.
+                      // Reload the list too so the row shows the new score.
+                      void report.investigate(uuid).then(() => {
+                        setLookupKey((value) => value + 1);
+                        scrollToReport();
+                      });
+                    }}
+                    onOpenReport={(uuid) => {
+                      void report.load(uuid).then(() => scrollToReport());
+                    }}
+                    onViewReport={(uuid) => {
+                      if (report.state.status !== 'loaded' || report.state.uuid !== uuid) {
+                        void report.load(uuid);
+                      }
+                      setFullReportOpen(true);
+                    }}
+                    activeUuid={report.state.status === 'idle' ? null : report.state.uuid}
+                    investigatingUuid={
+                      report.state.status === 'loading' ? report.state.uuid : null
+                    }
+                  />
+                ) : (
+                  <ErrorMessage
+                    title={
+                      mailboxStatus?.failure_reason === 'not_configured'
+                        ? 'No mailbox connected'
+                        : 'Mail collection is not working'
+                    }
+                    message={
+                      mailboxStatus?.failure_detail ??
+                      'The mailbox connection could not be read, so no mail is being collected.'
+                    }
+                  />
+                )}
               </section>
               )}
 
@@ -802,6 +1074,11 @@ function App() {
             if (report.state.status === 'error') void report.load(report.state.uuid);
           }}
           onCancel={report.cancel}
+          onVerdictSaved={() => {
+            if (report.state.status === 'loaded') void report.load(report.state.uuid);
+            // The inbox row shows the label too, so reload the list.
+            setLookupKey((value) => value + 1);
+          }}
         />
       )}
     </>

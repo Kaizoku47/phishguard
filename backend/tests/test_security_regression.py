@@ -51,11 +51,13 @@ def test_report_schema_exposes_no_storage_details() -> None:
     assert fields.isdisjoint({"body", "raw_body", "storage_id", "path", "evidence_root"})
 
 
-def test_exactly_six_domain_tables_in_metadata() -> None:
+def test_exactly_eight_domain_tables_in_metadata() -> None:
     """The table set is a deliberate, reviewed list.
 
     ``mailbox_cursor`` was added by the mailbox-ingestion change (migration 0003);
     it holds no message content, only how far one folder has been read.
+    ``website_scans`` and ``website_analysis_results`` were added by the website
+    scanner (migration 0007); they hold one submitted URL and its result only.
     """
     assert set(Base.metadata.tables) == {
         "email_evidence",
@@ -64,13 +66,35 @@ def test_exactly_six_domain_tables_in_metadata() -> None:
         "audit_events",
         "analysis_results",
         "mailbox_cursor",
+        "website_scans",
+        "website_analysis_results",
     }
 
 
 def test_no_new_migration_was_added() -> None:
     versions = Path(__file__).parents[1] / "alembic" / "versions"
     names = sorted(path.name for path in versions.glob("*.py") if not path.name.startswith("__"))
-    assert names == ["0001_baseline.py", "0002_email_ingestion.py", "0003_mailbox_ingestion.py"]
+    # 0004 adds two nullable human-verdict columns to email_evidence only.
+    # 0005 adds one nullable column, the IMAP folder a mailbox message came
+    # from, so the inbox can list one folder at a time. No new table in
+    # either, and no change to the automated result.
+    # 0006 adds the AI scoring result and combined-risk columns to
+    # analysis_results only. No new table, and score/risk_band stay deterministic.
+    # 0007 adds the two website scanner tables and a nullable audit link. No
+    # email table changes. 0008 adds one nullable page_evidence column to
+    # website_analysis_results only. 0009 adds supplementary narrative columns
+    # and a state check to website_analysis_results only.
+    assert names == [
+        "0001_baseline.py",
+        "0002_email_ingestion.py",
+        "0003_mailbox_ingestion.py",
+        "0004_analyst_verdict.py",
+        "0005_mailbox_folder.py",
+        "0006_ai_scoring.py",
+        "0007_website_scanner.py",
+        "0008_website_page_evidence.py",
+        "0009_website_ai_narrative.py",
+    ]
 
 
 def test_seven_tool_allowlist_is_unchanged() -> None:

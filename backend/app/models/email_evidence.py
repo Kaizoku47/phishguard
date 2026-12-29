@@ -54,6 +54,19 @@ SOURCE_MAILBOX = "mailbox"
 
 EMAIL_EVIDENCE_SOURCES: tuple[str, ...] = (SOURCE_UPLOAD, SOURCE_MAILBOX)
 
+# A human analyst decision, stored beside the automated result and never read
+# by the scoring engine. It lives on the evidence row so a re-analysis cannot
+# erase it, and the engine stays deterministic whatever a person writes here.
+ANALYST_VERDICT_MALICIOUS = "malicious"
+ANALYST_VERDICT_SAFE = "safe"
+ANALYST_VERDICT_NEEDS_REVIEW = "needs_review"
+
+ANALYST_VERDICTS: tuple[str, ...] = (
+    ANALYST_VERDICT_MALICIOUS,
+    ANALYST_VERDICT_SAFE,
+    ANALYST_VERDICT_NEEDS_REVIEW,
+)
+
 
 class EmailEvidence(Base):
     """One accepted upload: its bytes, its digest, and its parse state."""
@@ -71,7 +84,18 @@ class EmailEvidence(Base):
             name="deleted_state",
         ),
         CheckConstraint("source IN ('upload','mailbox')", name="source"),
+        CheckConstraint(
+            "analyst_verdict IS NULL OR analyst_verdict IN ('malicious','safe','needs_review')",
+            name="analyst_verdict",
+        ),
+        CheckConstraint(
+            "(analyst_verdict IS NULL AND analyst_verdict_at IS NULL) "
+            "OR (analyst_verdict IS NOT NULL AND analyst_verdict_at IS NOT NULL)",
+            name="analyst_verdict_state",
+        ),
         Index("ix_email_evidence_source", "source"),
+        # The inbox filters source + folder together.
+        Index("ix_email_evidence_mailbox_folder", "source", "mailbox_folder"),
         Index("ix_email_evidence_sha256", "sha256"),
         Index("ix_email_evidence_received_at", "received_at"),
         Index("ix_email_evidence_status", "status"),
@@ -102,11 +126,21 @@ class EmailEvidence(Base):
     # 'upload' for a browser upload, 'mailbox' when pulled from the configured
     # IMAP mailbox. Never inferred from header content.
     source: Mapped[str] = mapped_column(String(16), nullable=False, server_default=text("'upload'"))
+    # The IMAP folder a mailbox message was collected from. NULL for uploads,
+    # which have no folder. The inbox filters on it, so switching folders shows
+    # that folder's mail rather than everything ever collected.
+    mailbox_folder: Mapped[str | None] = mapped_column(String(255), nullable=True)
     parser_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
     defect_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     limit_exceeded: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # Machine-readable. Never a traceback and never message content.
     failure_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Human decision: 'malicious', 'safe' or 'needs_review'. Never an input to
+    # the deterministic score.
+    analyst_verdict: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    analyst_verdict_at: Mapped[DateTime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     deleted_at: Mapped[DateTime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     # Relationships. The database owns every cascade (see the foreign keys), so
@@ -127,4 +161,4 @@ class EmailEvidence(Base):
     )
 
 
-__all__ = ["EMAIL_EVIDENCE_STATUSES", "EmailEvidence"]
+__all__ = ["ANALYST_VERDICTS", "EMAIL_EVIDENCE_STATUSES", "EmailEvidence"]

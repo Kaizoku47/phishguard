@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, Download, LoaderCircle, ShieldCheck } from 'lucide-react';
-import type { InvestigationBundle } from '../../api/types';
+import type { AnalystVerdict, InvestigationBundle } from '../../api/types';
 import type { ReportState } from '../../hooks/useInvestigationReport';
-import { ApiError, fetchReportPdf } from '../../api/client';
+import { ApiError, fetchReportPdf, setAnalystVerdict } from '../../api/client';
 import { safeApiMessage } from '../../utils/api-messages';
 import { triggerPdfDownload } from '../../utils/pdf-download';
 import { useEvidenceDetails } from '../../hooks/useEvidenceDetails';
 import { formatTimestamp } from '../../utils/format';
+import ErrorMessage from '../ErrorMessage';
 import { EmptyReportState, ReportErrorState, ReportLoadingState } from './ReportStates';
 import {
   AttachmentAnalysisSection,
@@ -18,6 +19,13 @@ import {
   UrlAnalysisSection,
 } from './ReportSections';
 import EvidenceIntegritySection from './EvidenceIntegritySection';
+import {
+  ANALYST_VERDICTS,
+  aiEngineSummary,
+  analystVerdictLabel,
+  combinedBand,
+  combinedScore,
+} from './report-utils';
 
 const UNKNOWN = 'Not available';
 
@@ -119,21 +127,86 @@ function narrativeSummary(bundle: InvestigationBundle): string | null {
   return null;
 }
 
+export function AnalystVerdictControl({
+  value,
+  saving = false,
+  error = null,
+  onSelect,
+}: {
+  value: AnalystVerdict | null;
+  saving?: boolean;
+  error?: string | null;
+  onSelect?: (verdict: AnalystVerdict | null) => void;
+}) {
+  const current = value ?? null;
+  return (
+    <div className="analyst-verdict" role="group" aria-label="Analyst verdict">
+      <span className="meta-label">Analyst verdict</span>
+      <span className={`analyst-verdict__current analyst-verdict__current--${current ?? 'unset'}`}>
+        {analystVerdictLabel(current)}
+      </span>
+      <div className="analyst-verdict__actions">
+        {ANALYST_VERDICTS.map((option) => (
+          <button
+            key={option.value}
+            type="button"
+            className={`btn btn--small analyst-verdict__option${current === option.value ? ' is-selected' : ''}`}
+            aria-pressed={current === option.value}
+            disabled={saving || !onSelect}
+            onClick={() => onSelect?.(option.value)}
+          >
+            {option.label}
+          </button>
+        ))}
+        {current && (
+          <button
+            type="button"
+            className="btn btn--small btn--ghost"
+            disabled={saving || !onSelect}
+            onClick={() => onSelect?.(null)}
+          >
+            Clear
+          </button>
+        )}
+      </div>
+      <p className="panel-note analyst-verdict__note">
+        A human decision, stored on the evidence row. It never changes the automated score.
+      </p>
+      {saving && <p role="status">Saving verdict…</p>}
+      {error && (
+        <ErrorMessage
+          className="analyst-verdict__error"
+          title="Verdict not saved"
+          message={error}
+        />
+      )}
+    </div>
+  );
+}
+
 export function InvestigationOverview({
   bundle,
   status,
   sha256,
   digestLoading = false,
+  onSetVerdict,
+  verdictSaving = false,
+  verdictError = null,
 }: {
   bundle: InvestigationBundle;
   status?: string | null;
   sha256?: string | null;
   digestLoading?: boolean;
+  onSetVerdict?: (verdict: AnalystVerdict | null) => void;
+  verdictSaving?: boolean;
+  verdictError?: string | null;
 }) {
   const { report, metadata } = bundle;
   const subject = metadata.subject?.trim() ? metadata.subject : UNKNOWN;
   const sender = metadata.from_address?.trim() ? metadata.from_address : UNKNOWN;
   const summary = narrativeSummary(bundle);
+  const overviewScore = combinedScore(report);
+  const overviewBand = combinedBand(report);
 
   return (
     <section className="report-page-section report-overview" aria-labelledby="overview-title" data-implemented="true">
@@ -145,16 +218,29 @@ export function InvestigationOverview({
         {/* The verdict is the reason the page exists, so it shares the heading
             line instead of competing with the facts below it. */}
         <div className="report-overview__verdict">
-          <span className="meta-label">Risk score</span>
+          <span className="meta-label">Combined risk score</span>
           <div className="report-overview__scoreline">
-            <strong className="risk-score" aria-label={`Risk score ${report.score} out of 100`}>
-              {report.score}
+            <strong className="risk-score" aria-label={`Risk score ${overviewScore} out of 100`}>
+              {overviewScore}
             </strong>
             <span className="risk-score-max">/100</span>
-            <span className={`risk-badge risk-badge--${report.risk_band}`}>
-              {report.risk_band} risk band
+            <span className={`risk-badge risk-badge--${overviewBand}`}>
+              {overviewBand} risk band
             </span>
           </div>
+          <p className="report-overview__engines">
+            Deterministic {report.score}/100 ({report.risk_band})
+            {' · '}
+            {aiEngineSummary(report)}
+          </p>
+          {onSetVerdict && (
+            <AnalystVerdictControl
+              value={report.analyst_verdict ?? null}
+              saving={verdictSaving}
+              error={verdictError}
+              onSelect={onSetVerdict}
+            />
+          )}
         </div>
       </div>
 
@@ -188,17 +274,28 @@ export interface FullReportPageProps {
   onBack: () => void;
   onRetry?: () => void;
   onCancel?: () => void;
+  /** Called after a verdict is saved so the caller can reload the report. */
+  onVerdictSaved?: () => void;
 }
+
+type VerdictSaveState =
+  | { status: 'idle' }
+  | { status: 'saving' }
+  | { status: 'error'; message: string };
 
 export default function FullReportPage({
   reportState,
   onBack,
   onRetry,
   onCancel,
+  onVerdictSaved,
 }: FullReportPageProps) {
   const [activeSection, setActiveSection] = useState<string>(REPORT_SECTIONS[0].id);
   const [pdfExport, setPdfExport] = useState<PdfExportState>({ status: 'idle' });
+  const loading = reportState.status === 'loaded';
+  const [verdictSave, setVerdictSave] = useState<VerdictSaveState>({ status: 'idle' });
   const titleRef = useRef<HTMLHeadingElement>(null);
+  const pageRef = useRef<HTMLDivElement>(null);
   const exportController = useRef<AbortController | null>(null);
   const activeExportUuid = useRef<string | null>(null);
   const exportSeq = useRef(0);
@@ -224,12 +321,74 @@ export default function FullReportPage({
 
   useEffect(() => {
     setPdfExport({ status: 'idle' });
+    setVerdictSave({ status: 'idle' });
     return () => {
       exportController.current?.abort();
       exportSeq.current += 1;
       activeExportUuid.current = null;
     };
   }, [uuid]);
+
+  // Keep the nav highlight in step with the scroll position. The report page
+  // scrolls inside its own fixed container, not the window, so the listener
+  // must sit on that element. The card nearest the top of the container wins;
+  // at the very bottom the last card wins so it can be highlighted even when
+  // it is too short to reach the top line.
+  useEffect(() => {
+    const container = pageRef.current;
+    if (!loading || !container) return;
+    let frame = 0;
+    const update = () => {
+      frame = 0;
+      const threshold = container.getBoundingClientRect().top + 140;
+      let current: string = REPORT_SECTIONS[0].id;
+      const atBottom =
+        container.scrollHeight > container.clientHeight &&
+        container.scrollTop + container.clientHeight >= container.scrollHeight - 2;
+      if (atBottom) {
+        current = REPORT_SECTIONS[REPORT_SECTIONS.length - 1].id;
+      } else {
+        for (const section of REPORT_SECTIONS) {
+          const el = document.getElementById(section.id);
+          if (!el) continue;
+          if (el.getBoundingClientRect().top <= threshold) current = section.id;
+        }
+      }
+      setActiveSection((prev) => (prev === current ? prev : current));
+    };
+    const onScroll = () => {
+      if (frame) return;
+      frame = window.requestAnimationFrame(update);
+    };
+    container.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('resize', onScroll);
+    return () => {
+      if (frame) window.cancelAnimationFrame(frame);
+      container.removeEventListener('scroll', onScroll);
+      window.removeEventListener('resize', onScroll);
+    };
+  }, [loading]);
+
+  async function handleSetVerdict(next: AnalystVerdict | null) {
+    if (reportState.status !== 'loaded' || !uuid) return;
+    const targetUuid = reportState.uuid;
+    setVerdictSave({ status: 'saving' });
+    try {
+      await setAnalystVerdict(targetUuid, next);
+      if (!mounted.current) return;
+      setVerdictSave({ status: 'idle' });
+      onVerdictSaved?.();
+    } catch (caught) {
+      if (!mounted.current) return;
+      const apiError = caught instanceof ApiError ? caught : null;
+      setVerdictSave({
+        status: 'error',
+        message: apiError
+          ? safeApiMessage(apiError.status, apiError.kind)
+          : 'The analyst verdict was not saved. Try again.',
+      });
+    }
+  }
 
 
   const evidence = useEvidenceDetails(uuid);
@@ -275,7 +434,7 @@ export default function FullReportPage({
   }
 
   return (
-    <div className="report-page">
+    <div className="report-page" ref={pageRef}>
       <header className="report-page-header">
         {/* Same brand block as the sidebar, so the report reads as the same
             product rather than a lookalike. */}
@@ -330,7 +489,11 @@ export default function FullReportPage({
           <span role="status">{pdfExport.message}</span>
         )}
         {pdfExport.status === 'error' && pdfExport.uuid === uuid && (
-          <span role="alert" className="pdf-export-error">{pdfExport.message}</span>
+          <ErrorMessage
+            className="pdf-export-error"
+            title="Export failed"
+            message={pdfExport.message}
+          />
         )}
       </div>
 
@@ -381,10 +544,11 @@ export default function FullReportPage({
 
           <div className="report-page-content">
             {reportState.bundle.warnings.length > 0 && (
-              <div className="feedback feedback--error" role="status" aria-live="polite">
-                <strong>Partial report data</strong>
-                <p>{reportState.bundle.warnings.join(' ')}</p>
-              </div>
+              <ErrorMessage
+                tone="warning"
+                title="Partial report data"
+                message={reportState.bundle.warnings.join(' ')}
+              />
             )}
 
             <div id="report-section-overview" className="report-page-anchor">
@@ -393,6 +557,9 @@ export default function FullReportPage({
                 status={evidence.status}
                 sha256={evidence.sha256}
                 digestLoading={evidence.loading}
+                verdictSaving={verdictSave.status === 'saving'}
+                verdictError={verdictSave.status === 'error' ? verdictSave.message : null}
+                onSetVerdict={(next) => void handleSetVerdict(next)}
               />
             </div>
 

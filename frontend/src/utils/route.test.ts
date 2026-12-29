@@ -11,6 +11,8 @@ describe('route parsing', () => {
   it('maps each known path to its route', () => {
     expect(parseHash('#/upload')).toBe('upload');
     expect(parseHash('#/mailbox')).toBe('mailbox');
+    expect(parseHash('#/website')).toBe('website');
+    expect(parseHash('#/settings')).toBe('settings');
     expect(parseHash('#/home')).toBe('home');
   });
 
@@ -21,7 +23,7 @@ describe('route parsing', () => {
   });
 
   it('falls back instead of throwing on an unknown route', () => {
-    expect(parseHash('#/settings')).toBe(DEFAULT_ROUTE);
+    expect(parseHash('#/unknown')).toBe(DEFAULT_ROUTE);
     expect(parseHash('#/../../etc/passwd')).toBe(DEFAULT_ROUTE);
   });
 

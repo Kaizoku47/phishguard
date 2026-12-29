@@ -103,6 +103,13 @@ function mockApi(options: {
 } = {}): FetchMock {
   const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
     const url = String(input);
+    if (url.includes('/api/v1/mailbox/status')) {
+      return response({
+        enabled: true, connected: true, host: 'imap.example.com', port: 993,
+        user: 'analyst@example.com', folder: 'INBOX', authserv_ids: 'mx.google.com',
+        poll_seconds: 60,
+      });
+    }
     if (url.endsWith('/analyze')) return response({ id: 'any', status: 'analysed', score: 0, risk_band: 'low' }, 202);
     if (url.endsWith('/report')) return options.report?.() ?? response(reportFixture());
     if (url.includes('/api/v1/emails?')) return response(listFixture(listIds));
@@ -116,7 +123,7 @@ function mockApi(options: {
   return fetchMock;
 }
 
-// Fixtures are already scored, so the row action reads "Open report for …".
+// Fixtures are already scored: clicking the row loads its report into the card.
 async function loadReport() {
   const buttons = await screen.findAllByRole('button', {
     name: /^(Investigate|Open report for) Message /,
@@ -157,18 +164,72 @@ describe('Pass 2 — investigation report UI', () => {
   it('loads a report without an Authorization header', async () => {
     const fetchMock = mockApi();
     const { container } = render(<App />);
-    setUuid(`  ${UUID_A}  `);
+    window.location.hash = '#/mailbox';
     await loadReport();
 
     await expectLoaded();
     const urls = fetchMock.mock.calls.map((call) => String(call[0]));
     expect(urls).toContain(`${API_BASE}/api/v1/emails/${UUID_A}/report`);
-    const init = fetchMock.mock.calls[0][1] as RequestInit;
+    // The connection status is requested first, so find the report call by URL
+    // rather than relying on call order.
+    const reportCall = fetchMock.mock.calls.find((call) => String(call[0]).endsWith('/report'));
+    const init = reportCall?.[1] as RequestInit;
     expect(init.headers).toEqual({ Accept: 'application/json' });
     expect(container.ownerDocument.defaultView?.localStorage.length).toBe(0);
     expect(sessionStorage.length).toBe(0);
   });
 
+
+  it('changes the report card wording with the active investigation stage', async () => {
+    let stage = 'preflight';
+    let resolveAnalyze!: (value: Response) => void;
+    const analyzePending = new Promise<Response>((resolve) => {
+      resolveAnalyze = resolve;
+    });
+    let resolveReport!: (value: Response) => void;
+    const reportPending = new Promise<Response>((resolve) => {
+      resolveReport = resolve;
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/v1/mailbox/status')) {
+        return response({
+          enabled: true, connected: true, host: 'imap.example.com', port: 993,
+          user: 'analyst@example.com', folder: 'INBOX', authserv_ids: 'mx.google.com',
+          poll_seconds: 60,
+        });
+      }
+      if (url.includes('/api/v1/emails?')) {
+        const list = listFixture([UUID_A]);
+        return response({
+          ...list,
+          items: [{ ...list.items[0], score: null, risk_band: null }],
+        });
+      }
+      if (url.includes('/api/v1/investigation-progress/')) return response({ stage });
+      if (url.endsWith('/analyze')) return analyzePending;
+      if (url.endsWith('/report')) return reportPending;
+      if (url.endsWith('/attachments')) return response({ items: [] });
+      if (url.endsWith('/metadata')) return response({ links: [] });
+      throw new Error('unexpected');
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<App />);
+
+    const button = await screen.findByRole('button', { name: /^(Investigate|Open report for) Message / });
+    fireEvent.click(button);
+    expect(await screen.findByText('Checking connected services…')).toBeTruthy();
+
+    stage = 'intelligence_dns';
+    await waitFor(() =>
+      expect(screen.getByText('Checking sender domain records…')).toBeTruthy(),
+    );
+
+    act(() => resolveAnalyze(response({ id: UUID_A }, 202)));
+    expect(await screen.findByText('Retrieving the persisted investigation report…')).toBeTruthy();
+    act(() => resolveReport(response(reportFixture())));
+    await expectLoaded();
+  });
 
   it('prevents duplicate submissions while a report is loading', async () => {
     let resolveReport: ((value: Response) => void) | undefined;
@@ -190,9 +251,10 @@ describe('Pass 2 — investigation report UI', () => {
         fetchMock.mock.calls.filter((call) => String(call[0]).endsWith('/report')),
       ).toHaveLength(1),
     );
+    // A scored row opens its stored report; it does not run analysis again.
     expect(
       fetchMock.mock.calls.filter((call) => String(call[0]).endsWith('/analyze')),
-    ).toHaveLength(1);
+    ).toHaveLength(0);
     act(() => resolveReport?.(response(reportFixture())));
   });
 
@@ -203,6 +265,13 @@ describe('Pass 2 — investigation report UI', () => {
     });
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
+      if (url.includes('/api/v1/mailbox/status')) {
+        return response({
+          enabled: true, connected: true, host: 'imap.example.com', port: 993,
+          user: 'analyst@example.com', folder: 'INBOX', authserv_ids: 'mx.google.com',
+          poll_seconds: 60,
+        });
+      }
       if (url.includes('/api/v1/emails?')) return response(listFixture([UUID_A, UUID_B]));
       if (url.endsWith('/analyze')) return response({ id: 'any' }, 202);
       if (url.endsWith('/report')) return first;
@@ -282,24 +351,30 @@ describe('Pass 2 — investigation report UI', () => {
     setUuid(UUID_A);
     await loadReport();
 
-    await waitFor(() => expect(screen.getByText(/Request data is invalid/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/Some details are not valid/)).toBeTruthy());
   });
 
   it('shows network and server errors with retry', async () => {
+    // Every request fails: the connection status goes down first, and with it
+    // the inbox. The upload page still reports its own network failure.
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => {
         throw new TypeError('Failed to fetch');
       }),
     );
+    window.location.hash = '#/upload';
     render(<App />);
-    await waitFor(() => expect(screen.getAllByText(/Network error/).length).toBeGreaterThan(0));
+    await waitFor(() =>
+      expect(screen.getAllByText(/Cannot reach the local service/).length).toBeGreaterThan(0),
+    );
     cleanup();
+    window.location.hash = '#/mailbox';
 
     mockApi({ report: () => response({ detail: 'Internal server error.' }, 500) });
     render(<App />);
     await loadReport();
-    await waitFor(() => expect(screen.getByText(/Internal server error/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/Something went wrong on the server/)).toBeTruthy());
   });
 
 
@@ -339,7 +414,7 @@ describe('Pass 2 — investigation report UI', () => {
     setUuid(UUID_A);
     await loadReport();
 
-    await waitFor(() => expect(screen.getByText(/Internal server error/i)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/Something went wrong on the server/i)).toBeTruthy());
     expect(screen.queryByText(/SECRET_DB_PATH|\/var\/lib\/phishguard/)).toBeNull();
   });
 
@@ -364,7 +439,7 @@ describe('Pass 2 — investigation report UI', () => {
     await openFullReport();
 
     expect(screen.getByText(/Partial report data/)).toBeTruthy();
-    expect(screen.getByText(/Attachment metadata unavailable: Internal server error/)).toBeTruthy();
+    expect(screen.getByText(/Attachment metadata unavailable: Something went wrong on the server/)).toBeTruthy();
     expect(screen.queryByText(/SYNTHETIC_DB_DETAIL|db\.sqlite|stack trace/)).toBeNull();
     expect(screen.getAllByText('78').length).toBeGreaterThan(0);
   });
@@ -379,7 +454,7 @@ describe('Pass 2 — investigation report UI', () => {
     await loadReport();
     await openFullReport();
 
-    expect(screen.getByText(/Parsed metadata unavailable: Internal server error/)).toBeTruthy();
+    expect(screen.getByText(/Parsed metadata unavailable: Something went wrong on the server/)).toBeTruthy();
     expect(screen.queryByText(/SYNTHETIC_METADATA_DETAIL|\/srv\/internal\/path|secrets/)).toBeNull();
     expect(screen.getAllByText('78').length).toBeGreaterThan(0);
   });
@@ -395,7 +470,7 @@ describe('Pass 2 — investigation report UI', () => {
     await loadReport();
     await openFullReport();
 
-    expect(screen.getByText(/Attachment metadata unavailable: Network error/)).toBeTruthy();
+    expect(screen.getByText(/Attachment metadata unavailable: Cannot reach the local service/)).toBeTruthy();
     expect(screen.queryByText(/Failed to fetch/)).toBeNull();
   });
 

@@ -39,6 +39,7 @@ EXPECTED_WEIGHTS = {
     "url_shortener": 12,
     "attachment_risky_extension": 18,
     "url_reputation_hit": 20,
+    "attachment_hash_reputation_hit": 20,
     "newly_registered_domain": 25,
     "recently_registered_domain": 12,
     "benign_list_unsubscribe": -15,

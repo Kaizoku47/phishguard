@@ -33,6 +33,10 @@ class ExportSignal(BaseModel):
     contribution: int
     reason: str
     evaluated: bool
+    # Stored since the signal-category change. Undeclared here, every stored
+    # signal would fail validation and be dropped silently by _signals(), which
+    # emptied the PDF findings table without any error.
+    category: str | None = None
 
 
 class ExportMissingEvidence(BaseModel):
@@ -48,6 +52,28 @@ class ExportReputation(BaseModel):
     provider: str | None = None
     reputation: int | float | None = None
     pulse_count: int | None = None
+    # Stored by the OTX adapter. Undeclared, the whole entry is dropped silently,
+    # which is how the PDF lost them.
+    validation: list[str] | None = None
+    false_positive: bool | None = None
+
+
+class ExportVtHash(BaseModel):
+    """One VirusTotal digest entry. ``found: false`` means no record, not clean."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str | None = None
+    found: bool | None = None
+    malicious: int | None = None
+    suspicious: int | None = None
+    harmless: int | None = None
+    undetected: int | None = None
+    engines_total: int | None = None
+    first_submission_at: str | None = None
+    times_submitted: int | None = None
+    reputation: int | None = None
+    suggested_threat_label: str | None = None
 
 
 class ExportRegistration(BaseModel):
@@ -91,6 +117,7 @@ class ExportGeo(BaseModel):
 class ExportIntelligence(BaseModel):
     domains: dict[str, ExportReputation] = Field(default_factory=dict)
     hashes: dict[str, ExportReputation] = Field(default_factory=dict)
+    vt_hashes: dict[str, ExportVtHash] = Field(default_factory=dict)
     registrations: dict[str, ExportRegistration] = Field(default_factory=dict)
     dns: dict[str, ExportDns] = Field(default_factory=dict)
     geo: dict[str, ExportGeo] = Field(default_factory=dict)
@@ -106,6 +133,9 @@ class ExportEvidence(BaseModel):
     parser_version: str | None = None
     defect_count: int | None = None
     failure_reason: str | None = None
+    # Human decision, displayed beside the automated score and kept out of it.
+    analyst_verdict: str | None = None
+    analyst_verdict_at: str | None = None
 
 
 class ExportIntegrity(BaseModel):
@@ -148,6 +178,22 @@ class ExportAttachment(BaseModel):
     decode_ok: bool
 
 
+class ExportAiFinding(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    category: str | None = None
+    base_points: int = 0
+    points: int = 0
+    deducted_points: int = 0
+    counted: bool = False
+    shared_signals: list[str] = Field(default_factory=list)
+    label: str | None = None
+    detail: str | None = None
+    covers: list[str] = Field(default_factory=list)
+    reason: str | None = None
+
+
 class ExportAnalysis(BaseModel):
     score: int
     risk_band: str
@@ -159,6 +205,17 @@ class ExportAnalysis(BaseModel):
     narrative_reason: str | None = None
     engine_version: str
     created_at: str
+    # AI scoring engine result. Additive: score/risk_band above stay deterministic.
+    ai_status: str = "disabled"
+    ai_reason: str | None = None
+    ai_score: int | None = None
+    ai_findings: list[ExportAiFinding] = Field(default_factory=list)
+    combined_score: int | None = None
+    combined_band: str | None = None
+    combined_override: str | None = None
+    coverage: str = "deterministic_only"
+    ai_policy_version: str | None = None
+    ai_engine_version: str | None = None
 
 
 class ReportExportSnapshot(BaseModel):
@@ -215,6 +272,18 @@ def _reputations(value: Any) -> dict[str, ExportReputation]:
     return result
 
 
+def _vt_hashes(value: Any) -> dict[str, ExportVtHash]:
+    result: dict[str, ExportVtHash] = {}
+    if not isinstance(value, dict):
+        return result
+    for key, item in value.items():
+        try:
+            result[str(key)] = ExportVtHash.model_validate(item)
+        except (ValidationError, TypeError, ValueError):
+            continue
+    return result
+
+
 def _registrations(value: Any) -> dict[str, ExportRegistration]:
     result: dict[str, ExportRegistration] = {}
     if not isinstance(value, dict):
@@ -251,9 +320,20 @@ def _geo(value: Any) -> dict[str, ExportGeo]:
     return result
 
 
+def _ai_findings(value: Any) -> list[ExportAiFinding]:
+    """Validate every stored AI finding. Never drop one silently."""
+    result: list[ExportAiFinding] = []
+    if not isinstance(value, list):
+        return result
+    for item in value:
+        result.append(ExportAiFinding.model_validate(item))
+    return result
+
+
 def _analysis_snapshot(analysis: AnalysisResult) -> ExportAnalysis:
     intelligence = analysis.intelligence_results or {}
     signals = _signals(analysis.signals)
+    ai_status = str(analysis.ai_status or "disabled")
     return ExportAnalysis(
         score=int(analysis.score),
         risk_band=str(analysis.risk_band),
@@ -262,6 +342,7 @@ def _analysis_snapshot(analysis: AnalysisResult) -> ExportAnalysis:
         intelligence=ExportIntelligence(
             domains=_reputations(intelligence.get("domains")),
             hashes=_reputations(intelligence.get("hashes")),
+            vt_hashes=_vt_hashes(intelligence.get("vt_hashes")),
             registrations=_registrations(intelligence.get("registrations")),
             dns=_dns(intelligence.get("dns")),
             geo=_geo(intelligence.get("geo")),
@@ -272,6 +353,18 @@ def _analysis_snapshot(analysis: AnalysisResult) -> ExportAnalysis:
         narrative_reason=analysis.narrative_reason,
         engine_version=str(analysis.engine_version),
         created_at=_iso(analysis.created_at) or "",
+        ai_status=ai_status,
+        ai_reason=analysis.ai_reason,
+        ai_score=analysis.ai_score,
+        ai_findings=_ai_findings(analysis.ai_findings),
+        combined_score=(
+            analysis.combined_score if analysis.combined_score is not None else int(analysis.score)
+        ),
+        combined_band=str(analysis.combined_band or analysis.risk_band),
+        combined_override=analysis.combined_override,
+        coverage="both" if ai_status == "available" else "deterministic_only",
+        ai_policy_version=analysis.ai_policy_version,
+        ai_engine_version=analysis.ai_engine_version,
     )
 
 
@@ -388,6 +481,8 @@ async def assemble_report_snapshot(
             parser_version=evidence.parser_version,
             defect_count=evidence.defect_count,
             failure_reason=evidence.failure_reason,
+            analyst_verdict=evidence.analyst_verdict,
+            analyst_verdict_at=_iso(evidence.analyst_verdict_at),
         )
         export_analysis = _analysis_snapshot(analysis)
         export_metadata = _metadata_snapshot(parsed)

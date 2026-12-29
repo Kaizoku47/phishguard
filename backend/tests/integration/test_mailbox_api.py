@@ -16,6 +16,7 @@ from app.core.config import Settings, get_settings
 from app.main import create_app
 from app.services.mailbox import client, credentials
 from app.services.mailbox import poller as poller_module
+from app.services.mailbox.poller import MailboxPoller
 from fastapi.testclient import TestClient
 
 pytestmark = pytest.mark.integration
@@ -40,8 +41,13 @@ def _settings(tmp_path: Path) -> Settings:
             "mailbox_enabled": False,
             "mailbox_credentials_path": tmp_path / "cfg" / "mailbox.json",
             "agent_enabled": False,
+            "ai_scoring_enabled": False,
             "otx_api_key": None,
+            "otx_enabled": False,
+            "vt_enabled": False,
             "rdap_enabled": False,
+            "dns_checks_enabled": False,
+            "geo_enabled": False,
         }
     )
 
@@ -52,6 +58,9 @@ class FakeConnection:
     def __init__(self, **kwargs: Any) -> None:
         self.closed = False
         self.connection = self
+
+    def list_folders(self) -> list[str]:
+        return ["INBOX", "Archive"]
 
     def logout(self) -> tuple[str, list[bytes]]:
         self.closed = True
@@ -87,6 +96,30 @@ def test_status_starts_disconnected(mailbox_client: TestClient) -> None:
     assert body["connected"] is False
     assert body["enabled"] is False
     assert body["host"] is None
+    # "Never configured" is its own state: the panel must not read it as a
+    # broken mailbox.
+    assert body["failure_reason"] == "not_configured"
+    assert "Connect one" in body["failure_detail"]
+
+
+def test_status_names_an_unusable_stored_credential(
+    mailbox_client: TestClient, tmp_path: Path
+) -> None:
+    """A damaged file is not silently the same as no mailbox at all.
+
+    Before this, a malformed credential produced a bare `connected: false`, which
+    the panel rendered as "Not connected" — the operator had a stored mailbox and
+    was told they had none.
+    """
+    target = tmp_path / "cfg" / "mailbox.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("{not json", encoding="utf-8")
+
+    body = mailbox_client.get("/api/v1/mailbox/status").json()
+
+    assert body["connected"] is False
+    assert body["failure_reason"] == "credentials_malformed"
+    assert "damaged or incomplete" in body["failure_detail"]
 
 
 def test_connect_persists_the_mailbox_and_never_returns_the_password(
@@ -107,6 +140,43 @@ def test_connect_persists_the_mailbox_and_never_returns_the_password(
     stored = credentials.load(tmp_path / "cfg" / "mailbox.json")
     assert stored is not None
     assert stored.password == "synthetic-app-password"
+
+
+def test_test_endpoint_probes_the_login_without_storing_anything(
+    mailbox_client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(client, "connect", lambda settings: FakeConnection())
+
+    response = mailbox_client.post("/api/v1/mailbox/test", json=CONNECT_BODY)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True
+    assert body["host"] == "imap.example.com"
+    assert body["folders"] == ["INBOX", "Archive"]
+    assert "synthetic-app-password" not in response.text
+    # A test must never leave the credential on disk.
+    assert not (tmp_path / "cfg" / "mailbox.json").exists()
+
+
+def test_selected_folder_must_come_from_the_server(
+    mailbox_client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(client, "connect", lambda settings: FakeConnection())
+    body = {**CONNECT_BODY, "folder": "Archive"}
+
+    tested = mailbox_client.post("/api/v1/mailbox/test", json=body)
+    assert tested.status_code == 200
+    assert not (tmp_path / "cfg" / "mailbox.json").exists()
+
+    connected = mailbox_client.post("/api/v1/mailbox/connect", json=body)
+    assert connected.status_code == 200
+    stored = credentials.load(tmp_path / "cfg" / "mailbox.json")
+    assert stored is not None and stored.folder == "Archive"
+
+    bad = mailbox_client.post("/api/v1/mailbox/connect", json={**body, "folder": "Missing"})
+    assert bad.status_code == 400
+    assert "not available" in bad.json()["detail"]
 
 
 def test_connect_rejects_a_wrong_password_without_storing_anything(
@@ -194,3 +264,67 @@ def test_poller_start_does_not_raise_without_a_mailbox(
     with TestClient(create_app(settings)) as active:
         assert active.get("/api/v1/mailbox/status").status_code == 200
     assert asyncio.get_event_loop_policy()  # loop still usable after shutdown
+
+
+def test_folder_endpoints_require_a_connection(mailbox_client: TestClient) -> None:
+    listing = mailbox_client.get("/api/v1/mailbox/folders")
+    assert listing.status_code == 200
+    assert listing.json()["folders"] == []
+    assert "No mailbox" in listing.json()["error"]
+
+    change = mailbox_client.post("/api/v1/mailbox/folder", json={"folder": "Archive"})
+    assert change.status_code == 409
+
+
+def test_folder_can_be_changed_without_reconnecting(
+    mailbox_client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(client, "connect", lambda settings: FakeConnection())
+    mailbox_client.post("/api/v1/mailbox/connect", json=CONNECT_BODY)
+
+    listing = mailbox_client.get("/api/v1/mailbox/folders")
+    assert listing.status_code == 200
+    assert listing.json()["folders"] == ["INBOX", "Archive"]
+    assert listing.json()["current"] == "INBOX"
+
+    changed = mailbox_client.post("/api/v1/mailbox/folder", json={"folder": "Archive"})
+    assert changed.status_code == 200
+    assert changed.json()["folder"] == "Archive"
+
+    stored = credentials.load(tmp_path / "cfg" / "mailbox.json")
+    assert stored is not None
+    assert stored.folder == "Archive"
+    # The login is untouched; only the folder moved.
+    assert stored.password == "synthetic-app-password"
+
+    missing = mailbox_client.post("/api/v1/mailbox/folder", json={"folder": "Nope"})
+    assert missing.status_code == 400
+    assert "not available" in missing.json()["detail"]
+
+
+async def test_changing_the_folder_collects_before_it_answers(
+    mailbox_client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A folder switch must not return an empty inbox.
+
+    The poller collects in the background, so answering before the first cycle
+    leaves the operator looking at an empty list and needing a browser reload.
+    """
+    monkeypatch.setattr(client, "connect", lambda settings: FakeConnection())
+    mailbox_client.post("/api/v1/mailbox/connect", json=CONNECT_BODY)
+
+    polled: list[str] = []
+
+    async def _recording_poll(self) -> dict[str, int]:
+        polled.append(self._settings.mailbox_folder)
+        return {"ingested": 1}
+
+    monkeypatch.setattr(MailboxPoller, "poll_once", _recording_poll)
+
+    changed = mailbox_client.post("/api/v1/mailbox/folder", json={"folder": "Archive"})
+    assert changed.status_code == 200
+    # The new folder is collected before the answer, not only after it. The
+    # background loop may poll it again; what matters is that the folder was
+    # already collected when the response was sent.
+    assert polled, "the folder was not collected before the response"
+    assert set(polled) == {"Archive"}

@@ -14,6 +14,8 @@ The five tables are:
 | ``audit_events`` | The append-only, security-relevant audit trail |
 | ``analysis_results`` | One current result per evidence record |
 | ``mailbox_cursor`` | How far one IMAP mailbox folder has been read |
+| ``website_scans`` | One submitted website URL and its state |
+| ``website_analysis_results`` | One current result per website scan |
 """
 
 from app.models.analysis_result import AnalysisResult
@@ -23,6 +25,8 @@ from app.models.email_attachment import EmailAttachment
 from app.models.email_evidence import EmailEvidence
 from app.models.mailbox_cursor import MailboxCursor
 from app.models.parsed_email import ParsedEmail
+from app.models.website_analysis_result import WebsiteAnalysisResult
+from app.models.website_scan import WebsiteScan
 
 __all__ = [
     "AnalysisResult",
@@ -32,4 +36,6 @@ __all__ = [
     "EmailEvidence",
     "MailboxCursor",
     "ParsedEmail",
+    "WebsiteAnalysisResult",
+    "WebsiteScan",
 ]

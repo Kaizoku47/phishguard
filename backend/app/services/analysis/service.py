@@ -9,6 +9,7 @@ intelligence off the event loop, then writes one authoritative
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
@@ -18,12 +19,38 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.config import Settings, get_settings
-from app.core.exceptions import NotFoundError
+from app.core.exceptions import InvestigationFailedError, NotFoundError
 from app.models import AnalysisResult, EmailAttachment, EmailEvidence, ParsedEmail
 from app.models.analysis_result import NARRATIVE_DISABLED, NARRATIVE_UNAVAILABLE
 from app.models.email_evidence import SOURCE_UPLOAD
 from app.services.analysis.agent import AgentContext, investigate
+from app.services.analysis.ai_engine import (
+    AiEvidenceContext,
+    AiScoringOutcome,
+    body_excerpt,
+    run_ai_scoring,
+)
+from app.services.analysis.ai_score import (
+    AI_ENGINE_VERSION,
+    AI_POLICY_VERSION,
+    AI_REASON_DISABLED,
+    AI_STATUS_AVAILABLE,
+    AI_STATUS_DISABLED,
+    combine_risk,
+    score_ai_findings,
+)
 from app.services.analysis.intel import collect_intelligence
+from app.services.analysis.preflight import check_preflight
+from app.services.analysis.progress import (
+    STAGE_AI_SCORING,
+    STAGE_INTELLIGENCE_REPUTATION,
+    STAGE_NARRATIVE,
+    STAGE_PREFLIGHT,
+    STAGE_SCORING,
+    STAGE_SIGNALS,
+    clear_investigation_stage,
+    set_investigation_stage,
+)
 from app.services.analysis.score import ScoreResult, build_score_result
 from app.services.analysis.signals import (
     evaluate_intelligence_signals,
@@ -39,6 +66,8 @@ SessionFactory = async_sessionmaker[Any]
 class _ParsedSnapshot:
     """Minimal immutable parsed-field view used by deterministic signals."""
 
+    subject: str | None
+    text_body: str | None
     from_address: str | None
     from_display_name: str | None
     reply_to_addresses: list[str] | None
@@ -64,6 +93,8 @@ def _snapshot(
 ) -> tuple[_ParsedSnapshot, list[_AttachmentSnapshot]]:
     return (
         _ParsedSnapshot(
+            subject=parsed.subject,
+            text_body=parsed.text_body,
             from_address=parsed.from_address,
             from_display_name=parsed.from_display_name,
             reply_to_addresses=list(parsed.reply_to_addresses or []),
@@ -89,6 +120,7 @@ async def analyse_and_persist(
     evidence_id: UUID,
     session_factory: SessionFactory,
     settings: Settings | None = None,
+    progress: Callable[[str], None] | None = None,
 ) -> ScoreResult:
     """Calculate and persist at most one result for one evidence record.
 
@@ -118,28 +150,82 @@ async def analyse_and_persist(
         parsed_snapshot, attachment_snapshots = _snapshot(parsed, attachments)
 
     resolved_settings = settings or get_settings()
-    signals = evaluate_signals(parsed_snapshot, attachment_snapshots)
-    # Verified authentication results replace the always-unevaluated signal.
-    # The check is cheap and pure, so it runs on the event loop.
-    auth = evaluate_trusted_auth(
-        parsed_snapshot.headers,
-        resolved_settings.trusted_authserv_ids,
-        source=evidence_source,
-    )
-    auth_signals = verified_auth_signals(auth)
-    if auth_signals:
-        signals = [signal for signal in signals if signal.id != "auth_results_unverifiable"]
-        signals = [*signals, *auth_signals]
-    intelligence = await asyncio.to_thread(
-        collect_intelligence,
+    try:
+        if progress is not None:
+            progress(STAGE_SIGNALS)
+        signals = evaluate_signals(parsed_snapshot, attachment_snapshots)
+        # Verified authentication results replace the always-unevaluated signal.
+        # The check is cheap and pure, so it runs on the event loop.
+        auth = evaluate_trusted_auth(
+            parsed_snapshot.headers,
+            resolved_settings.trusted_authserv_ids,
+            source=evidence_source,
+        )
+        auth_signals = verified_auth_signals(auth)
+        if auth_signals:
+            signals = [signal for signal in signals if signal.id != "auth_results_unverifiable"]
+            signals = [*signals, *auth_signals]
+        if progress is not None:
+            progress(STAGE_INTELLIGENCE_REPUTATION)
+            intelligence = await asyncio.to_thread(
+                collect_intelligence,
+                parsed_snapshot,
+                attachment_snapshots,
+                resolved_settings,
+                on_stage=progress,
+            )
+        else:
+            intelligence = await asyncio.to_thread(
+                collect_intelligence,
+                parsed_snapshot,
+                attachment_snapshots,
+                resolved_settings,
+            )
+        # Provider-evidence signals run after collection and before scoring. A
+        # failed lookup leaves the entry absent, so it contributes nothing.
+        if progress is not None:
+            progress(STAGE_SCORING)
+        signals = [
+            *signals,
+            *evaluate_intelligence_signals(parsed_snapshot, intelligence, attachment_snapshots),
+        ]
+        result = build_score_result(signals)
+    except Exception as exc:
+        # The deterministic engine is compulsory too: a failure aborts the
+        # investigation and stores no partial result.
+        raise InvestigationFailedError from exc
+    if progress is not None and resolved_settings.ai_scoring_enabled:
+        progress(STAGE_AI_SCORING)
+    ai_outcome = await _score_with_ai(
+        resolved_settings,
         parsed_snapshot,
         attachment_snapshots,
-        resolved_settings,
+        result.signals,
+        intelligence.as_dict(),
     )
-    # Provider-evidence signals run after collection and before scoring. A
-    # failed lookup leaves the entry absent, so it contributes nothing.
-    signals = [*signals, *evaluate_intelligence_signals(parsed_snapshot, intelligence)]
-    result = build_score_result(signals)
+    if resolved_settings.ai_scoring_enabled and ai_outcome.status != AI_STATUS_AVAILABLE:
+        # AI is compulsory when enabled (the default). No row is written, so the
+        # operator can retry and the report never claims a deterministic-only
+        # result as if the investigation had finished.
+        raise InvestigationFailedError
+    reasons = dict(ai_outcome.findings)
+    evaluated_ids = [str(item["id"]) for item in result.signals if item.get("evaluated") is True]
+    if ai_outcome.status == AI_STATUS_AVAILABLE:
+        ai_table = score_ai_findings(reasons.keys(), evaluated_ids)
+        ai_payload = [
+            {**entry, "reason": reasons.get(str(entry["id"]), "")} for entry in ai_table.findings
+        ]
+        ai_score_value: int | None = ai_table.points
+    else:
+        ai_payload = []
+        ai_score_value = None
+    combined = combine_risk(
+        result.score,
+        result.signals,
+        ai_score_value,
+        ai_outcome.status,
+        reasons.keys(),
+    )
     if resolved_settings.agent_enabled:
         narrative_status, narrative_reason = NARRATIVE_UNAVAILABLE, "investigation pending"
     else:
@@ -161,6 +247,15 @@ async def analyse_and_persist(
                         narrative=None,
                         narrative_status=narrative_status,
                         narrative_reason=narrative_reason,
+                        ai_status=ai_outcome.status,
+                        ai_reason=ai_outcome.reason,
+                        ai_score=ai_score_value,
+                        ai_findings=ai_payload,
+                        combined_score=combined.combined_score,
+                        combined_band=combined.combined_band,
+                        combined_override=combined.override,
+                        ai_policy_version=AI_POLICY_VERSION,
+                        ai_engine_version=AI_ENGINE_VERSION,
                         engine_version=result.engine_version,
                     )
                 )
@@ -176,6 +271,51 @@ async def analyse_and_persist(
         if winner is None:
             raise
         return result
+
+
+async def _score_with_ai(
+    settings: Settings,
+    parsed: _ParsedSnapshot,
+    attachments: list[_AttachmentSnapshot],
+    signals: list[dict[str, object]],
+    intelligence: dict[str, Any],
+) -> AiScoringOutcome:
+    """Run the AI scoring engine off the event loop.
+
+    The outcome is returned, not raised: the caller decides what a failed AI
+    engine means. With scoring enabled (the default) it fails the investigation;
+    when explicitly disabled the deterministic result is kept.
+    """
+    if not settings.ai_scoring_enabled:
+        return AiScoringOutcome(AI_STATUS_DISABLED, AI_REASON_DISABLED)
+    context = AiEvidenceContext(
+        subject=parsed.subject,
+        from_address=parsed.from_address,
+        from_display_name=parsed.from_display_name,
+        reply_to_addresses=tuple(parsed.reply_to_addresses or []),
+        headers={key: list(value) for key, value in (parsed.headers or {}).items()},
+        links=tuple(dict(link) for link in (parsed.links or [])),
+        attachments=tuple(
+            {
+                "filename": item.filename,
+                "declared_content_type": item.declared_content_type,
+                "detected_content_type": item.detected_content_type,
+                "sha256": item.sha256,
+            }
+            for item in attachments
+        ),
+        signals=tuple(signals),
+        domains=dict(intelligence.get("domains") or {}),
+        hashes=dict(intelligence.get("hashes") or {}),
+        missing=tuple(
+            item for item in (intelligence.get("missing") or []) if isinstance(item, dict)
+        ),
+        body_excerpt=body_excerpt(parsed.text_body, parsed.html_body),
+    )
+    try:
+        return await asyncio.to_thread(run_ai_scoring, context, settings)
+    except Exception:
+        return AiScoringOutcome("unavailable", "ai_unavailable")
 
 
 async def store_narrative(
@@ -240,23 +380,43 @@ async def run_investigation(
     evidence_id: UUID,
     session_factory: SessionFactory,
     settings: Settings | None = None,
+    progress_key: UUID | None = None,
 ) -> ScoreResult:
     """Commit deterministic analysis first, then run the supplementary agent."""
     resolved = settings or get_settings()
-    result = await analyse_and_persist(evidence_id, session_factory, resolved)
-    if not resolved.agent_enabled:
-        return result
+    progress: Callable[[str], None] | None = None
+    if progress_key is not None:
 
-    loaded = await _load_agent_context(evidence_id, session_factory)
-    if loaded is None:
+        def report_progress(stage: str) -> None:
+            set_investigation_stage(progress_key, stage)
+
+        progress = report_progress
+        progress(STAGE_PREFLIGHT)
+    try:
+        # The guard runs first: when an enabled check cannot complete, the
+        # investigation does not start and no partial report is stored.
+        await asyncio.to_thread(check_preflight, resolved)
+        result = await analyse_and_persist(
+            evidence_id, session_factory, resolved, progress=progress
+        )
+        if not resolved.agent_enabled:
+            return result
+
+        loaded = await _load_agent_context(evidence_id, session_factory)
+        if loaded is None:
+            return result
+        analysis_id, context = loaded
+        if progress is not None:
+            progress(STAGE_NARRATIVE)
+        outcome = await asyncio.to_thread(investigate, context, resolved)
+        await store_narrative(
+            analysis_id,
+            session_factory,
+            outcome.narrative,
+            outcome.status,
+            outcome.reason,
+        )
         return result
-    analysis_id, context = loaded
-    outcome = await asyncio.to_thread(investigate, context, resolved)
-    await store_narrative(
-        analysis_id,
-        session_factory,
-        outcome.narrative,
-        outcome.status,
-        outcome.reason,
-    )
-    return result
+    finally:
+        if progress_key is not None:
+            clear_investigation_stage(progress_key)

@@ -214,6 +214,12 @@ no drift in the latest verification.
 `0003_mailbox_ingestion` adds `email_evidence.source` (`upload` or `mailbox`,
 checked) and the `mailbox_cursor` table described below.
 
+`0004_analyst_verdict` adds the nullable human verdict columns
+`email_evidence.analyst_verdict` (`malicious`, `safe`, `needs_review` or NULL)
+and `analyst_verdict_at`. They are set only by the operator endpoint, never read
+by the scoring engine, and kept out of `analysis_results` so a re-analysis
+cannot overwrite a human decision.
+
 ### The mailbox cursor
 
 One row per configured IMAP folder:

@@ -49,6 +49,19 @@ class FakeImap:
         self.commands.append(("AUTHENTICATE", mechanism, callback(b"").decode()))
         return "OK", [b"ok"]
 
+    def list(self, directory: str = "", pattern: str = "*") -> tuple[str, list[bytes]]:
+        self.commands.append(("LIST", directory, pattern))
+        if "list" in self.fail:
+            raise self.fail["list"]
+        return "OK", [
+            b'(\\HasNoChildren) "/" "Archive"',
+            b'(\\HasChildren \\Noselect) "/" "[Gmail]"',
+            b'(\\HasNoChildren \\Important) "/" "[Gmail]/All Mail"',
+            b'(\\HasNoChildren) "/" "INBOX"',
+            b'(\\HasNoChildren) "." "Sent Items"',
+            b'(\\HasNoChildren) "/" "&ACY-"',
+        ]
+
     def status(self, folder: str, what: str) -> tuple[str, list[bytes]]:
         self.commands.append(("STATUS", folder, what))
         if "status" in self.fail:
@@ -299,3 +312,48 @@ def test_folder_is_selected_read_only(monkeypatch: pytest.MonkeyPatch) -> None:
         pass
 
     assert session.connection.selected_readonly is True  # type: ignore[attr-defined]
+
+
+def test_folder_listing_decodes_names_and_excludes_noselect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    patch_imap(monkeypatch)
+    session = client.connect(make_settings())
+
+    assert session.list_folders() == [
+        "INBOX",
+        "&",
+        "[Gmail]/All Mail",
+        "Archive",
+        "Sent Items",
+    ]
+    assert ("LIST", "", "*") in FakeImap.instances[0].commands
+
+
+def test_folder_listing_failure_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Broken(FakeImap):
+        def list(self, directory: str = "", pattern: str = "*") -> tuple[str, list[bytes]]:
+            raise imaplib.IMAP4.error("server detail")
+
+    patch_imap(monkeypatch, Broken)
+    session = client.connect(make_settings())
+    with pytest.raises(client.MailboxError) as excinfo:
+        session.list_folders()
+    assert excinfo.value.reason == "folder_list_failed"
+    assert "server detail" not in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (b'(\\HasNoChildren) "/" "INBOX"', ("\\HasNoChildren", "INBOX")),
+        # The flag list contains a space; a naive split glued the delimiter on.
+        (b'(\\HasChildren \\Noselect) "/" "[Gmail]"', ("\\HasChildren \\Noselect", "[Gmail]")),
+        (b'(\\HasNoChildren) "." "Sent Items"', ("\\HasNoChildren", "Sent Items")),
+        (b'(\\HasNoChildren) "/" Archive', ("\\HasNoChildren", "Archive")),
+        (b'(\\Noselect) NIL "Top"', ("\\Noselect", "Top")),
+        (b"not a list reply", None),
+    ],
+)
+def test_list_reply_parsing(raw: bytes, expected: tuple[str, str] | None) -> None:
+    assert client._parse_list_entry(raw) == expected

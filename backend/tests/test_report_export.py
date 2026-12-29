@@ -20,7 +20,7 @@ from app.core.config import Settings
 from app.core.exceptions import AnalysisNotPerformedError, EvidenceStorageError, NotFoundError
 from app.main import create_app
 from app.services.report import snapshot as snapshot_module
-from app.services.report.pdf import render_report_pdf
+from app.services.report.pdf import analyst_verdict_label, render_report_pdf, signal_status
 from app.services.report.snapshot import (
     ExportAnalysis,
     ExportAttachment,
@@ -28,6 +28,7 @@ from app.services.report.snapshot import (
     ExportIntegrity,
     ExportIntelligence,
     ExportMetadata,
+    ExportVtHash,
     ReportExportSnapshot,
     assemble_report_snapshot,
 )
@@ -65,7 +66,9 @@ class FakeFactory:
         return self.session
 
 
-def make_evidence(uuid: str, digest: str | None, status: str = "parsed") -> SimpleNamespace:
+def make_evidence(
+    uuid: str, digest: str | None, status: str = "parsed", analyst_verdict: str | None = None
+) -> SimpleNamespace:
     return SimpleNamespace(
         id=UUID(uuid),
         status=status,
@@ -76,6 +79,10 @@ def make_evidence(uuid: str, digest: str | None, status: str = "parsed") -> Simp
         defect_count=0,
         failure_reason=None,
         storage_id="aa/bb/never-exposed.eml",
+        analyst_verdict=analyst_verdict,
+        analyst_verdict_at=(
+            datetime(2026, 12, 15, 8, 0, tzinfo=UTC) if analyst_verdict is not None else None
+        ),
     )
 
 
@@ -90,6 +97,7 @@ def make_analysis(score: int = 0) -> SimpleNamespace:
                 "contribution": 0,
                 "reason": "Untrusted.",
                 "evaluated": False,
+                "category": "authentication",
             }
         ],
         intelligence_results={
@@ -100,6 +108,15 @@ def make_analysis(score: int = 0) -> SimpleNamespace:
         narrative=None,
         narrative_status="unavailable",
         narrative_reason="investigation pending",
+        ai_status="disabled",
+        ai_reason=None,
+        ai_score=None,
+        ai_findings=[],
+        combined_score=None,
+        combined_band=None,
+        combined_override=None,
+        ai_policy_version=None,
+        ai_engine_version=None,
         engine_version="1.0.0",
         created_at=datetime(2026, 12, 2, 3, 30, tzinfo=UTC),
     )
@@ -182,12 +199,17 @@ def patch_snapshot_loaders(
     *,
     digest_a: str | None = DIGEST_A,
     digest_b: str | None = DIGEST_B,
+    analyst_verdict: str | None = None,
 ) -> list[Any]:
     sessions: list[Any] = []
 
     async def load_evidence(session: Any, email_id: UUID) -> SimpleNamespace:
         sessions.append(session)
-        return make_evidence(str(email_id), digest_a if str(email_id) == UUID_A else digest_b)
+        return make_evidence(
+            str(email_id),
+            digest_a if str(email_id) == UUID_A else digest_b,
+            analyst_verdict=analyst_verdict,
+        )
 
     async def load_analysis(session: Any, email_id: UUID) -> SimpleNamespace:
         return make_analysis(0)
@@ -277,6 +299,71 @@ async def test_zero_score_and_provider_state_and_narrative_state_preserved(
     assert snapshot.analysis.intelligence.missing[0].reason == "api_key_not_configured"
 
 
+@pytest.mark.asyncio
+async def test_a_stored_signal_with_a_category_survives_the_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every stored signal now carries a category. ExportSignal forbids unknown
+    fields, so an undeclared one drops the whole signal without an error and the
+    PDF findings table silently empties."""
+    patch_snapshot_loaders(monkeypatch)
+    snapshot = await assemble_report_snapshot(UUID(UUID_A), FakeFactory(FakeSession()), settings())
+    assert len(snapshot.analysis.signals) == 1
+    assert snapshot.analysis.signals[0].id == "auth_results_unverifiable"
+    assert snapshot.analysis.signals[0].category == "authentication"
+
+
+@pytest.mark.asyncio
+async def test_vt_consensus_and_otx_extra_fields_survive_the_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both provider shapes must be declared, or extra="forbid" drops them.
+
+    ExportReputation did not declare validation/false_positive and ExportVtHash
+    did not exist; a silent validation failure is how the PDF loses evidence.
+    """
+
+    patch_snapshot_loaders(monkeypatch)
+    analysis = make_analysis()
+    analysis.intelligence_results = {
+        "domains": {},
+        "hashes": {
+            DIGEST_A: {
+                "provider": "otx",
+                "reputation": -3,
+                "pulse_count": 50,
+                "validation": ["whitelist"],
+                "false_positive": False,
+            }
+        },
+        "vt_hashes": {
+            DIGEST_A: {
+                "provider": "virustotal",
+                "found": True,
+                "malicious": 12,
+                "engines_total": 71,
+                "first_submission_at": "2025-12-06T00:00:00Z",
+                "suggested_threat_label": "trojan.invoice",
+            }
+        },
+        "missing": [],
+    }
+
+    async def load_analysis(session: Any, email_id: UUID) -> SimpleNamespace:
+        return analysis
+
+    monkeypatch.setattr(snapshot_module, "_load_analysis", load_analysis)
+    snapshot = await assemble_report_snapshot(UUID(UUID_A), FakeFactory(FakeSession()), settings())
+
+    otx = snapshot.analysis.intelligence.hashes[DIGEST_A]
+    assert otx.validation == ["whitelist"]
+    assert otx.false_positive is False
+    vt = snapshot.analysis.intelligence.vt_hashes[DIGEST_A]
+    assert vt.malicious == 12
+    assert vt.engines_total == 71
+    assert vt.suggested_threat_label == "trojan.invoice"
+
+
 @pytest.mark.parametrize("verified", [True, False, None])
 @pytest.mark.asyncio
 async def test_integrity_states_are_independent_of_digest(
@@ -324,6 +411,128 @@ def test_pdf_handles_long_url_unicode_and_many_rows() -> None:
     data = render_report_pdf(snapshot)
     assert data.startswith(b"%PDF-")
     assert len(data) > 15000
+
+
+def test_signal_status_keeps_the_four_states_apart() -> None:
+    def signal(**overrides: Any) -> SimpleNamespace:
+        values: dict[str, Any] = {
+            "evaluated": True,
+            "contribution": 0,
+            "severity": "none",
+        }
+        values.update(overrides)
+        return SimpleNamespace(**values)
+
+    assert signal_status(signal(evaluated=False)) == (
+        "Not checked — evidence missing",
+        "0 points — not checked",
+    )
+    assert signal_status(signal(contribution=20, severity="high")) == (
+        "Counted in the score",
+        "20 points",
+    )
+    assert signal_status(signal(contribution=-15, severity="none")) == (
+        "Checked — benign",
+        "-15 points",
+    )
+    # Verified auth that passed: evaluated, zero weight, severity none.
+    assert signal_status(signal()) == ("Checked — neutral", "0 points")
+    # A failed auth method the 30-point cap reduced to zero keeps its severity.
+    assert signal_status(signal(severity="medium")) == ("Checked — cap reached", "0 points")
+
+
+def test_analyst_verdict_label_keeps_states_apart() -> None:
+    assert analyst_verdict_label(None) == "Not set"
+    assert analyst_verdict_label("malicious") == "Malicious"
+    assert analyst_verdict_label("safe") == "Safe"
+    assert analyst_verdict_label("needs_review") == "Needs review"
+
+
+@pytest.mark.asyncio
+async def test_snapshot_carries_analyst_verdict(monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_snapshot_loaders(monkeypatch, analyst_verdict="malicious")
+    snapshot = await assemble_report_snapshot(UUID(UUID_A), FakeFactory(FakeSession()), settings())
+    assert snapshot.evidence.analyst_verdict == "malicious"
+    assert snapshot.evidence.analyst_verdict_at == "2026-12-15T08:00:00Z"
+    # The automated result is untouched by the human decision.
+    assert snapshot.analysis.score == 0
+    assert snapshot.analysis.risk_band == "low"
+
+
+def test_pdf_prints_analyst_verdict_beside_the_score(tmp_path: Path) -> None:
+    if shutil.which("pdftotext") is None:
+        pytest.skip("pdftotext not installed")
+    snapshot = make_snapshot()
+    snapshot.evidence.analyst_verdict = "needs_review"
+    pdf = tmp_path / "verdict.pdf"
+    pdf.write_bytes(render_report_pdf(snapshot))
+    pdftotext = shutil.which("pdftotext") or "pdftotext"
+    text = subprocess.run(  # noqa: S603 - fixed local tool, no user input
+        [pdftotext, str(pdf), "-"],  # noqa: S607 - resolved above
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    flat = " ".join(text.split())
+    assert "Analyst verdict" in flat
+    assert "Needs review" in flat
+    assert "recorded human decision" in flat
+    assert "This is automated analysis, not a human analyst conclusion" not in flat
+
+
+def test_pdf_prints_the_digest_consensus_without_a_verdict(tmp_path: Path) -> None:
+    if shutil.which("pdftotext") is None:
+        pytest.skip("pdftotext not installed")
+    snapshot = make_snapshot()
+    snapshot.analysis.intelligence.vt_hashes = {
+        DIGEST_A: ExportVtHash(
+            provider="virustotal",
+            found=True,
+            malicious=23,
+            engines_total=70,
+            first_submission_at="2017-04-06T00:00:00Z",
+            times_submitted=512,
+            suggested_threat_label="trojan.invoice",
+        )
+    }
+    pdf = tmp_path / "consensus.pdf"
+    pdf.write_bytes(render_report_pdf(snapshot))
+    pdftotext = shutil.which("pdftotext") or "pdftotext"
+    text = subprocess.run(  # noqa: S603 - fixed local tool, no user input
+        [pdftotext, str(pdf), "-"],  # noqa: S607 - resolved above
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    flat = " ".join(text.split())
+    assert "Digest consensus (VirusTotal)" in flat
+    assert "23 of 70 engines" in flat
+    # The label is wrapped inside a narrow column, so the check is on the
+    # unwrapped text and not on the PDF's line breaks.
+    assert "trojan.invoice" in flat.replace("\n", "")
+    # Counts are evidence, never a verdict. The phrase "clean bill of health"
+    # is the refusal, so only a bare verdict is forbidden.
+    assert "safe" not in flat.lower()
+    assert "is clean" not in flat.lower()
+    assert "marked safe" not in flat.lower()
+
+
+def test_pdf_keeps_the_automated_note_without_a_verdict(tmp_path: Path) -> None:
+    if shutil.which("pdftotext") is None:
+        pytest.skip("pdftotext not installed")
+    pdf = tmp_path / "no-verdict.pdf"
+    pdf.write_bytes(render_report_pdf(make_snapshot()))
+    pdftotext = shutil.which("pdftotext") or "pdftotext"
+    text = subprocess.run(  # noqa: S603 - fixed local tool, no user input
+        [pdftotext, str(pdf), "-"],  # noqa: S607 - resolved above
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    flat = " ".join(text.split())
+    assert "Analyst verdict" in flat
+    assert "Not set" in flat
+    assert "This is automated analysis, not a human analyst conclusion" in flat
 
 
 def test_pdf_renders_multiple_pages() -> None:

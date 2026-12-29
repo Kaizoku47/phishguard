@@ -51,6 +51,10 @@ SIGNAL_WEIGHTS: dict[str, int] = {
     "auth_results_verified": 0,
     # Evidence-backed signals (provider data, not heuristics).
     "url_reputation_hit": 20,
+    # Same tier as a URL pulse hit: the exact digest was reported in community
+    # threat data. It is evidence about the file, never a malware verdict, and a
+    # digest match does not prove this message carried the reported file.
+    "attachment_hash_reputation_hit": 20,
     "newly_registered_domain": 25,
     "recently_registered_domain": 12,
     # Benign markers. Negative so they can cancel false positives.

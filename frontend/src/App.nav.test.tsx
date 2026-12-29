@@ -10,6 +10,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 const EMPTY_LIST = { items: [], total: 0, limit: 25, offset: 0 };
+const EMPTY_WEBSITE_LIST = { items: [], total: 0, limit: 25, offset: 0 };
 const DISCONNECTED = {
   enabled: false,
   connected: false,
@@ -28,6 +29,9 @@ describe('Investigate navigation', () => {
       const url = String(input);
       if (url.includes('/mailbox/status')) return Promise.resolve(jsonResponse(DISCONNECTED));
       if (url.includes('/api/v1/emails')) return Promise.resolve(jsonResponse(EMPTY_LIST));
+      if (url.includes('/api/v1/websites')) {
+        return Promise.resolve(jsonResponse(EMPTY_WEBSITE_LIST));
+      }
       return Promise.resolve(jsonResponse({}, 404));
     });
     window.location.hash = '';
@@ -76,6 +80,64 @@ describe('Investigate navigation', () => {
     expect(window.location.hash).toBe('#/upload');
   });
 
+  it('does not show a Report item in the sidebar', () => {
+    render(<App />);
+
+    const nav = screen.getByRole('complementary', { name: 'Primary navigation' });
+    expect(within(nav).queryByRole('button', { name: /^Report$/ })).toBeNull();
+  });
+
+  it('goes to the home page from the PHISHGUARD logo', () => {
+    window.location.hash = '#/mailbox';
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: 'PHISHGUARD home' }));
+
+    expect(window.location.hash).toBe('#/');
+    expect(screen.getByRole('heading', { name: /Begin with/i })).toBeTruthy();
+  });
+
+  it('opens the settings page from the sidebar and marks it active', async () => {
+    vi.mocked(fetch).mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/v1/settings')) {
+        return Promise.resolve(
+          jsonResponse({
+            keys: {
+              otx: { configured: false, masked: null },
+              vt: { configured: false, masked: null },
+            },
+            ai_providers: [
+              {
+                id: 'default',
+                name: 'NVIDIA NIM',
+                base_url: 'https://integrate.api.nvidia.com/v1',
+                api_mode: 'auto',
+                resolved_api_mode: 'openai',
+                context_tokens: null,
+                model: 'nvidia/nemotron-3-ultra-550b-a55b',
+                needs_api_key: true,
+                key: { configured: false, masked: null },
+                configured: false,
+                saved: false,
+              },
+            ],
+          }),
+        );
+      }
+      return Promise.resolve(jsonResponse({}, 404));
+    });
+    render(<App />);
+
+    const settings = screen.getByRole('button', { name: /Settings/i });
+    fireEvent.click(settings);
+
+    expect(window.location.hash).toBe('#/settings');
+    expect(await screen.findByRole('heading', { name: /Connect provider keys/i })).toBeTruthy();
+    expect(settings.getAttribute('aria-current')).toBe('page');
+    expect(settings.className).toContain('active');
+  });
+
   it('switches to the mailbox page and back', () => {
     // Deep-linking a child route must expand the Investigate group so the
     // active child is visible; the group starts collapsed on a first visit.
@@ -90,6 +152,69 @@ describe('Investigate navigation', () => {
     fireEvent.click(screen.getByRole('button', { name: /Upload \.eml/i }));
     expect(screen.getByRole('heading', { name: /Evidence workspace/i })).toBeTruthy();
     expect(window.location.hash).toBe('#/upload');
+  });
+
+  it('shows the active model picker on the upload and connect email pages', async () => {
+    vi.mocked(fetch).mockImplementation((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/settings')) {
+        return Promise.resolve(
+          jsonResponse({
+            keys: {
+              otx: { configured: false, masked: null },
+              vt: { configured: false, masked: null },
+            },
+            ai_providers: [
+              {
+                id: 'p1',
+                name: 'asAi',
+                base_url: 'https://serveras.click/v1',
+                api_mode: 'openai',
+                resolved_api_mode: 'openai',
+                context_tokens: 200000,
+                model: 'asai/gpt-6-sol',
+                needs_api_key: true,
+                key: { configured: true, masked: 'asai****qY' },
+                configured: true,
+                saved: true,
+              },
+            ],
+          }),
+        );
+      }
+      if (url.includes('/api/v1/settings/ai/probe')) {
+        return Promise.resolve(
+          jsonResponse({ api_mode: 'openai', models: [{ id: 'asai/gpt-6-sol' }] }),
+        );
+      }
+      if (url.includes('/mailbox/status')) return Promise.resolve(jsonResponse(DISCONNECTED));
+      if (url.includes('/api/v1/emails')) return Promise.resolve(jsonResponse(EMPTY_LIST));
+      if (url.includes('/api/v1/websites')) {
+        return Promise.resolve(jsonResponse(EMPTY_WEBSITE_LIST));
+      }
+      return Promise.resolve(jsonResponse({}, 404));
+    });
+    window.location.hash = '#/upload';
+    render(<App />);
+
+    const provider = (await screen.findByLabelText('Provider')) as HTMLSelectElement;
+    expect(provider.value).toBe('p1');
+    const model = (await screen.findByLabelText('Model')) as HTMLSelectElement;
+    expect(model.value).toBe('asai/gpt-6-sol');
+    expect(document.querySelector('.model-picker__value')?.textContent).toContain(
+      'asai/gpt-6-sol',
+    );
+    expect(screen.getByRole('heading', { name: 'AI model' })).toBeTruthy();
+    const picker = document.querySelector('.model-picker') as HTMLElement;
+    const reportCard = document.querySelector('.report-slot') as HTMLElement;
+    expect(
+      picker.compareDocumentPosition(reportCard) & Node.DOCUMENT_POSITION_PRECEDING,
+    ).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /Connect email/i }));
+    expect(await screen.findByRole('heading', { name: /Mailbox connection/i })).toBeTruthy();
+    expect(screen.getByLabelText('Provider')).toBeTruthy();
+    expect(screen.getByLabelText('Model')).toBeTruthy();
   });
 
   it('marks the active page in the sub-list', () => {
@@ -249,10 +374,107 @@ describe('Investigate navigation', () => {
     await screen.findByRole('button', { name: /View Full Report/i });
     expect(screen.getByText('52', { selector: 'strong.risk-score' })).toBeTruthy();
 
-    // The other page owns its own report state.
+    // The other page owns its own report state and its own empty wording.
     window.location.hash = '#/mailbox';
     await waitFor(() => expect(screen.queryByText('View Full Report')).toBeNull());
     expect(screen.getByText('No investigation yet')).toBeTruthy();
+    expect(screen.getByText('Opened from the mailbox inbox')).toBeTruthy();
+    expect(screen.queryByText('Automatically populated after upload')).toBeNull();
+    expect(screen.queryByText(/Upload an \.eml file/)).toBeNull();
+  });
+
+  it('shows the Email / Website switcher and opens the website page', async () => {
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: /Investigate/i }));
+    const subnav = document.getElementById('investigate-subnav') as HTMLElement;
+    const tabs = within(subnav).getAllByRole('tab');
+    const email = tabs.find((tab) => tab.textContent?.includes('Email'));
+    const website = tabs.find((tab) => tab.textContent?.includes('Website'));
+
+    expect(email).toBeTruthy();
+    expect(email?.getAttribute('aria-selected')).toBe('true');
+    expect(email?.className).toContain('is-active');
+    expect(website).toBeTruthy();
+    expect(website?.getAttribute('aria-selected')).toBe('false');
+    expect((website as HTMLButtonElement).disabled).toBe(false);
+    expect(website?.textContent).not.toContain('Soon');
+
+    fireEvent.click(website as HTMLElement);
+    expect(window.location.hash).toBe('#/website');
+    expect(website?.getAttribute('aria-selected')).toBe('true');
+    expect(await screen.findByRole('heading', { name: /Website scan/i })).toBeTruthy();
+
+    // The Website tab owns its sub-list: email-only entries disappear and the
+    // website entry carries the active state.
+    expect(
+      within(document.getElementById('investigate-subnav') as HTMLElement).queryByRole(
+        'button',
+        { name: /Upload \.eml/i },
+      ),
+    ).toBeNull();
+    expect(
+      within(document.getElementById('investigate-subnav') as HTMLElement).queryByRole(
+        'button',
+        { name: /Connect email/i },
+      ),
+    ).toBeNull();
+    const activeWebsite = within(
+      document.getElementById('investigate-subnav') as HTMLElement,
+    ).getByRole('button', { name: /Website check/i });
+    expect(activeWebsite.className).toContain('active');
+    expect(activeWebsite.getAttribute('aria-current')).toBe('page');
+
+    // Switching back to Email restores the email entries and its active state.
+    fireEvent.click(email as HTMLElement);
+    expect(window.location.hash).toBe('#/upload');
+    const activeUpload = within(
+      document.getElementById('investigate-subnav') as HTMLElement,
+    ).getByRole('button', { name: /Upload \.eml/i });
+    expect(activeUpload.className).toContain('active');
+    expect(activeUpload.getAttribute('aria-current')).toBe('page');
+  });
+
+  it('opens the website page from the collapsed-rail flyout', async () => {
+    render(<App />);
+    fireEvent.click(screen.getByRole('button', { name: /Hide navigation/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Investigate/i }));
+    const flyout = document.getElementById('investigate-flyout') as HTMLElement;
+    fireEvent.click(within(flyout).getByRole('button', { name: /Website check/i }));
+    expect(window.location.hash).toBe('#/website');
+    expect(document.getElementById('investigate-flyout')).toBeNull();
+    expect(await screen.findByRole('heading', { name: /Website scan/i })).toBeTruthy();
+  });
+
+  it('labels the Email and Website sub-groups in the collapsed-rail flyout', () => {
+    render(<App />);
+
+    fireEvent.click(screen.getByRole('button', { name: /Hide navigation/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Investigate/i }));
+    const flyout = document.getElementById('investigate-flyout') as HTMLElement;
+    const labels = within(flyout)
+      .getAllByText(/^(Email|Website)$/)
+      .map((node) => node.textContent);
+
+    expect(labels).toContain('Email');
+    expect(labels).toContain('Website');
+  });
+
+  it('shows only the active website entry in the collapsed-rail flyout', async () => {
+    window.location.hash = '#/website';
+    render(<App />);
+    await screen.findByRole('heading', { name: /Website scan/i });
+
+    fireEvent.click(screen.getByRole('button', { name: /Hide navigation/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Investigate/i }));
+    const flyout = document.getElementById('investigate-flyout') as HTMLElement;
+
+    expect(within(flyout).queryByRole('button', { name: /Upload \.eml/i })).toBeNull();
+    expect(within(flyout).queryByRole('button', { name: /Connect email/i })).toBeNull();
+    expect(within(flyout).queryByText('Email')).toBeNull();
+    const website = within(flyout).getByRole('button', { name: /Website check/i });
+    expect(website.className).toContain('is-active');
+    expect(website.getAttribute('aria-current')).toBe('page');
   });
 
   it('marks the active sub-item with the active class and renders no index badges', () => {

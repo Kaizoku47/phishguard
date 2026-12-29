@@ -1,7 +1,60 @@
-import type { MissingEvidence, ParsedMetadata } from '../../api/types';
+import type { AnalystVerdict, MissingEvidence, ParsedMetadata } from '../../api/types';
 
 export const NA = 'Not available';
-export const NOT_CHECKED = 'Not counted';
+export interface SignalStatusInput {
+  evaluated: boolean;
+  contribution: number;
+  severity?: string | null;
+}
+
+export type SignalStatusKey = 'not-checked' | 'counted' | 'benign' | 'neutral' | 'capped';
+
+export interface SignalStatus {
+  key: SignalStatusKey;
+  label: string;
+  points: string;
+}
+
+/**
+ * Status and points wording for one finding.
+ *
+ * `evaluated` alone cannot separate a neutral pass (`auth_results_verified`,
+ * zero weight, severity `none`) from a failed authentication method that the
+ * 30-point cap reduced to zero: both are evaluated with contribution 0. The
+ * cap keeps severity high/medium, so severity separates them without reading
+ * free-text reasons. Mirrored by `signal_status` in the PDF renderer; keep the
+ * two wordings in step.
+ */
+export function signalStatus(signal: SignalStatusInput): SignalStatus {
+  if (!signal.evaluated) {
+    return { key: 'not-checked', label: 'Not checked — evidence missing', points: '0 points — not checked' };
+  }
+  if (signal.contribution > 0) {
+    return { key: 'counted', label: 'Counted in the score', points: `${signal.contribution} points` };
+  }
+  if (signal.contribution < 0) {
+    return { key: 'benign', label: 'Checked — benign', points: `${signal.contribution} points` };
+  }
+  if (signal.severity === 'none') {
+    return { key: 'neutral', label: 'Checked — neutral', points: '0 points' };
+  }
+  return { key: 'capped', label: 'Checked — cap reached', points: '0 points' };
+}
+export const ANALYST_VERDICTS: { value: AnalystVerdict; label: string }[] = [
+  { value: 'malicious', label: 'Malicious' },
+  { value: 'safe', label: 'Safe' },
+  { value: 'needs_review', label: 'Needs review' },
+];
+
+/**
+ * Wording for the human analyst verdict. Mirrored by `analyst_verdict_label`
+ * in the PDF renderer; keep the two in step. An unset verdict is its own
+ * state, never "safe".
+ */
+export function analystVerdictLabel(value: AnalystVerdict | string | null | undefined): string {
+  return ANALYST_VERDICTS.find((item) => item.value === value)?.label ?? 'Not set';
+}
+
 export const NO_RESULT = 'No matching record';
 
 export function display(value: string | number | null | undefined, fallback = NA): string {
@@ -57,6 +110,34 @@ export function defang(url: string): string {
     .replace(/^http:\/\//i, 'hxxp://')
     .replace(/^https:\/\//i, 'hxxps://')
     .replace(/\./g, '[.]');
+}
+
+export interface IntelEntry {
+  provider?: string | null;
+  reputation?: number | null;
+  pulse_count?: number | null;
+}
+
+export type IntelState = 'hit' | 'no-data' | 'absent';
+
+export const NO_COMMUNITY_DATA = 'No community data';
+export const WEAK_EVIDENCE = 'weak evidence';
+
+/**
+ * Classify one reputation entry for display.
+ *
+ * A zero or missing value is the provider saying nothing, not saying "clean".
+ * Printed as `reputation 0 · pulses 0` a thin record read like a measured
+ * result, so every table uses this one rule: a pulse or a non-zero reputation
+ * is a hit; a present entry with neither is "no community data"; no entry at
+ * all is "no matching record".
+ */
+export function intelState(entry: IntelEntry | null | undefined): IntelState {
+  if (!entry) return 'absent';
+  const pulses = entry.pulse_count ?? 0;
+  const reputation = entry.reputation ?? 0;
+  if (pulses > 0 || reputation !== 0) return 'hit';
+  return 'no-data';
 }
 
 export interface ProviderState {
@@ -138,6 +219,7 @@ const SIGNAL_TITLES: Record<string, string> = {
   benign_list_unsubscribe: 'Carries a mailing-list unsubscribe header',
   benign_domain_whitelisted: 'Sender domain is on the provider whitelist',
   url_reputation_hit: 'Link appears in threat-intelligence pulses',
+  attachment_hash_reputation_hit: 'Attachment digest appears in threat-intelligence pulses',
   newly_registered_domain: 'Sender domain registered in the last 30 days',
   recently_registered_domain: 'Sender domain registered in the last 90 days',
 };
@@ -148,4 +230,40 @@ export function signalTitle(id: string): string {
 
 export function authenticationMissing(items: MissingEvidence[]): MissingEvidence | undefined {
   return items.find((item) => item.target === 'auth:spf_dkim_dmarc');
+}
+
+/** Combined score, falling back to the deterministic score on older reports. */
+export function combinedScore(report: { score: number; combined_score?: number }): number {
+  return report.combined_score ?? report.score;
+}
+
+export function combinedBand(report: { risk_band: string; combined_band?: string }): string {
+  return report.combined_band ?? report.risk_band;
+}
+
+/** One plain sentence for the AI engine state. Never calls it a verdict. */
+export function aiEngineSummary(report: {
+  ai_status?: string;
+  ai_score?: number | null;
+  ai_reason?: string | null;
+}): string {
+  const status = report.ai_status ?? 'disabled';
+  if (status === 'available') {
+    return `AI engine added ${report.ai_score ?? 0} point(s) from its findings.`;
+  }
+  if (status === 'unavailable') {
+    return 'AI engine was unavailable, so the combined score equals the deterministic score.';
+  }
+  if (status === 'failed') {
+    return 'AI output was rejected, so the combined score equals the deterministic score.';
+  }
+  return 'AI engine is disabled, so the combined score equals the deterministic score.';
+}
+
+export function aiStatusLabel(report: { ai_status?: string }): string {
+  const status = report.ai_status ?? 'disabled';
+  if (status === 'available') return 'Available';
+  if (status === 'unavailable') return 'Unavailable';
+  if (status === 'failed') return 'Output rejected';
+  return 'Disabled';
 }

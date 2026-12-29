@@ -42,6 +42,13 @@ REASON_EXPLANATIONS: dict[str, ReasonExplanation] = {
             "The score is unaffected because the result is recorded as missing."
         ),
     ),
+    "provider_disabled": ReasonExplanation(
+        label="Check turned off",
+        detail=(
+            "This check is turned off in Settings, so it was not run. "
+            "The score is unaffected because the result is recorded as missing."
+        ),
+    ),
     "invalid_api_key": ReasonExplanation(
         label="Intelligence key rejected",
         detail=("The configured API key was rejected as malformed before any request was sent."),

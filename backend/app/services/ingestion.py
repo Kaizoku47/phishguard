@@ -29,6 +29,7 @@ from app.core.config import Settings
 from app.core.exceptions import (
     EmptyPayloadError,
     EvidenceStorageError,
+    InvestigationBlockedError,
     NotFoundError,
     ParsingNotCompleteError,
     PayloadTooLargeError,
@@ -118,6 +119,7 @@ async def create_evidence_record(
     stored: StoredObject,
     declared_content_type: str | None,
     source: str = SOURCE_UPLOAD,
+    mailbox_folder: str | None = None,
 ) -> tuple[UUID, datetime]:
     """Insert the evidence row and the ``uploaded`` audit event in TX-1."""
     try:
@@ -131,6 +133,7 @@ async def create_evidence_record(
                     declared_content_type=declared_content_type,
                     status=STATUS_PARSING,
                     source=source,
+                    mailbox_folder=mailbox_folder,
                 )
                 session.add(evidence)
                 await session.flush()
@@ -143,6 +146,7 @@ async def create_evidence_record(
                             "size_bytes": stored.size_bytes,
                             "sha256": stored.sha256,
                             "source": source,
+                            "mailbox_folder": mailbox_folder,
                         },
                     )
                 )
@@ -263,6 +267,8 @@ async def ingest_message(
     semaphore: asyncio.Semaphore | None = None,
     source: str = SOURCE_UPLOAD,
     investigate: bool = True,
+    mailbox_folder: str | None = None,
+    progress_key: UUID | None = None,
 ) -> dict[str, Any]:
     """Run the full authoritative ingestion sequence and build the 201 body.
 
@@ -283,13 +289,19 @@ async def ingest_message(
     async def _run() -> dict[str, Any]:
         stored = await receive_and_publish(chunks, store)
         evidence_id, received_at = await create_evidence_record(
-            session_factory, stored, declared_content_type, source
+            session_factory, stored, declared_content_type, source, mailbox_folder
         )
         result = parse_published_evidence(store, stored.storage_id, settings)
         status = await persist_parse(session_factory, evidence_id, result)
         if investigate and status != STATUS_DELETED:
             try:
-                await run_investigation(evidence_id, session_factory, settings)
+                await run_investigation(
+                    evidence_id, session_factory, settings, progress_key=progress_key
+                )
+            except InvestigationBlockedError:
+                # The guard stopped the investigation before it started. The
+                # caller must see why, so the upload request reports it.
+                raise
             except Exception:
                 # The upload, parse and deterministic result are already
                 # committed. Supplementary investigation must not undo them.

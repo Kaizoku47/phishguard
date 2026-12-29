@@ -34,8 +34,13 @@ def _test_settings():
         update={
             "agent_enabled": False,
             "agent_api_key": None,
+            "ai_scoring_enabled": False,
             "otx_api_key": None,
+            "otx_enabled": True,
+            "vt_enabled": False,
             "rdap_enabled": False,
+            "dns_checks_enabled": False,
+            "geo_enabled": False,
         }
     )
 
@@ -132,6 +137,100 @@ async def test_t51_analysis_persists_one_authoritative_result() -> None:
         async with factory() as session:
             count_again = await session.scalar(select(func.count()).select_from(AnalysisResult))
         assert count_again == 1
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_attachment_digest_hit_reaches_the_score(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The attachment rows are actually handed to the provider-evidence signals.
+
+    Unit tests can call the signal directly; only this test proves the service
+    passes the stored digests through, which is the join that silently degrades
+    to "no signal" when it is forgotten.
+    """
+    settings = _test_settings()
+    url = settings.database_url_test
+    validate_test_target(url)
+    engine = create_async_engine(url, pool_pre_ping=True)
+    factory: async_sessionmaker[Any] = async_sessionmaker(
+        engine, expire_on_commit=False, autoflush=False
+    )
+    digest = _digest("attachment-bytes")
+    evidence_result = IntelligenceResult(
+        hashes={digest: {"provider": "otx", "reputation": 0, "pulse_count": 4}}
+    )
+
+    def pulsed_intelligence(*args: object, **kwargs: object) -> IntelligenceResult:
+        return evidence_result
+
+    monkeypatch.setattr(analysis_service, "collect_intelligence", pulsed_intelligence)
+
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(
+                text(
+                    "TRUNCATE email_attachments, parsed_emails, analysis_results, "
+                    "audit_events, email_evidence CASCADE"
+                )
+            )
+
+        async with factory() as session, session.begin():
+            evidence = EmailEvidence(
+                sha256=_digest("hash-signal-evidence"),
+                size_bytes=8,
+                storage_id="cc/dd/" + "c" * 32 + ".eml",
+                status="parsed",
+            )
+            session.add(evidence)
+            await session.flush()
+            parsed = ParsedEmail(
+                email_evidence_id=evidence.id,
+                parser_version="phishguard-parser-2.3.3",
+                from_address="a@example.test",
+                reply_to_addresses=[],
+                date_header="Tue, 17 Nov 2026 10:00:00 +0000",
+                date_parsed=datetime(2026, 11, 17, 10, 0, tzinfo=UTC),
+                links=[],
+                html_body=None,
+                headers={},
+                multipart=False,
+                part_count=2,
+                max_depth=0,
+                defect_count=0,
+                defect_types=[],
+            )
+            session.add(parsed)
+            await session.flush()
+            session.add(
+                EmailAttachment(
+                    parsed_email_id=parsed.id,
+                    part_index=1,
+                    category="attachment",
+                    filename="invoice.pdf",
+                    declared_content_type="application/pdf",
+                    detected_content_type="application/pdf",
+                    decode_ok=True,
+                    sha256=digest,
+                    size_bytes=8,
+                )
+            )
+            evidence_id = evidence.id
+
+        result = await analyse_and_persist(evidence_id, factory, settings)
+
+        hits = [s for s in result.signals if s["id"] == "attachment_hash_reputation_hit"]
+        assert len(hits) == 1
+        assert hits[0]["contribution"] == 20
+        assert hits[0]["category"] == "attachment"
+        assert hits[0]["evaluated"] is True
+        assert "invoice.pdf" in str(hits[0]["reason"])
+        async with factory() as session:
+            stored = await session.scalar(select(AnalysisResult))
+        assert stored is not None
+        assert stored.score == result.score
     finally:
         await engine.dispose()
 

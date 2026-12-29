@@ -21,6 +21,8 @@ from app.models import (
     EmailEvidence,
     MailboxCursor,
     ParsedEmail,
+    WebsiteAnalysisResult,
+    WebsiteScan,
 )
 
 EXPECTED_TABLES = {
@@ -30,6 +32,8 @@ EXPECTED_TABLES = {
     "email_attachments",
     "email_evidence",
     "parsed_emails",
+    "website_scans",
+    "website_analysis_results",
 }
 
 EXPECTED_MODELS = {
@@ -39,6 +43,8 @@ EXPECTED_MODELS = {
     "email_evidence": EmailEvidence,
     "mailbox_cursor": MailboxCursor,
     "parsed_emails": ParsedEmail,
+    "website_scans": WebsiteScan,
+    "website_analysis_results": WebsiteAnalysisResult,
 }
 
 
@@ -94,6 +100,9 @@ def test_email_evidence_columns() -> None:
         "failure_reason",
         "deleted_at",
         "source",
+        "analyst_verdict",
+        "analyst_verdict_at",
+        "mailbox_folder",
     }
     assert columns["sha256"].nullable is False
     assert columns["size_bytes"].nullable is False
@@ -106,6 +115,8 @@ def test_email_evidence_columns() -> None:
     assert columns["limit_exceeded"].nullable is True
     assert columns["failure_reason"].nullable is True
     assert columns["deleted_at"].nullable is True
+    assert columns["analyst_verdict"].nullable is True
+    assert columns["analyst_verdict_at"].nullable is True
     assert "CHAR" in str(columns["sha256"].type).upper()
 
 
@@ -203,13 +214,15 @@ def test_audit_events_columns() -> None:
         "occurred_at",
         "event_type",
         "email_evidence_id",
+        "website_scan_id",
         "detail",
         "actor",
     }
     assert columns["event_type"].nullable is False
-    # The link to the evidence is nullable: an audit record outlives a
+    # The links to the subject are nullable: an audit record outlives a
     # physical deletion of its subject.
     assert columns["email_evidence_id"].nullable is True
+    assert columns["website_scan_id"].nullable is True
     assert columns["detail"].nullable is True
     assert columns["actor"].nullable is True
 
@@ -226,6 +239,15 @@ def test_analysis_results_columns() -> None:
         "narrative",
         "narrative_status",
         "narrative_reason",
+        "ai_status",
+        "ai_reason",
+        "ai_score",
+        "ai_findings",
+        "combined_score",
+        "combined_band",
+        "combined_override",
+        "ai_policy_version",
+        "ai_engine_version",
         "engine_version",
         "created_at",
     }
@@ -238,23 +260,32 @@ def test_analysis_results_columns() -> None:
     assert columns["engine_version"].nullable is False
     assert columns["narrative"].nullable is True
     assert columns["narrative_reason"].nullable is True
+    assert columns["ai_status"].nullable is False
+    assert columns["ai_findings"].nullable is False
+    assert columns["ai_score"].nullable is True
+    assert columns["combined_score"].nullable is True
 
 
 def test_foreign_keys_and_their_deletion_behaviour() -> None:
     """The cascade rules are part of the approved design, not a detail."""
     expected = {
-        ParsedEmail: ("email_evidence_id", "email_evidence.id", "CASCADE"),
-        EmailAttachment: ("parsed_email_id", "parsed_emails.id", "CASCADE"),
-        AuditEvent: ("email_evidence_id", "email_evidence.id", "SET NULL"),
-        AnalysisResult: ("email_evidence_id", "email_evidence.id", "CASCADE"),
+        ParsedEmail: [("email_evidence_id", "email_evidence.id", "CASCADE")],
+        EmailAttachment: [("parsed_email_id", "parsed_emails.id", "CASCADE")],
+        AuditEvent: [
+            ("email_evidence_id", "email_evidence.id", "SET NULL"),
+            ("website_scan_id", "website_scans.id", "SET NULL"),
+        ],
+        AnalysisResult: [("email_evidence_id", "email_evidence.id", "CASCADE")],
+        WebsiteAnalysisResult: [("website_scan_id", "website_scans.id", "CASCADE")],
     }
-    for model, (column, target, ondelete) in expected.items():
+    for model, relations in expected.items():
         foreign_keys = list(_table(model).foreign_keys)
-        assert len(foreign_keys) == 1, model.__name__
-        foreign_key = foreign_keys[0]
-        assert foreign_key.parent.name == column, model.__name__
-        assert foreign_key.target_fullname == target, model.__name__
-        assert foreign_key.ondelete == ondelete, model.__name__
+        assert len(foreign_keys) == len(relations), model.__name__
+        actual = {
+            (foreign_key.parent.name, foreign_key.target_fullname, foreign_key.ondelete)
+            for foreign_key in foreign_keys
+        }
+        assert actual == set(relations), model.__name__
 
 
 def test_unique_constraints() -> None:
@@ -280,6 +311,13 @@ def test_unique_constraints() -> None:
     }
     assert attachment_uniques == {("parsed_email_id", "part_index")}
 
+    website_uniques = {
+        tuple(column.name for column in constraint.columns)
+        for constraint in WebsiteAnalysisResult.__table__.constraints
+        if constraint.__class__.__name__ == "UniqueConstraint"
+    }
+    assert website_uniques == {("website_scan_id",)}
+
 
 def test_check_constraints_exist_with_the_approved_names() -> None:
     expected = {
@@ -287,6 +325,8 @@ def test_check_constraints_exist_with_the_approved_names() -> None:
             "ck_email_evidence_status",
             "ck_email_evidence_deleted_state",
             "ck_email_evidence_source",
+            "ck_email_evidence_analyst_verdict",
+            "ck_email_evidence_analyst_verdict_state",
         },
         EmailAttachment: {
             "ck_email_attachments_digest_state",
@@ -296,6 +336,25 @@ def test_check_constraints_exist_with_the_approved_names() -> None:
             "ck_analysis_results_score",
             "ck_analysis_results_band",
             "ck_analysis_results_narrative_state",
+            "ck_analysis_results_ai_score",
+            "ck_analysis_results_combined_score",
+            "ck_analysis_results_combined_band",
+            "ck_analysis_results_ai_status",
+        },
+        WebsiteScan: {
+            "ck_website_scans_status",
+            "ck_website_scans_deleted_state",
+            "ck_website_scans_analyst_verdict",
+            "ck_website_scans_analyst_verdict_state",
+        },
+        WebsiteAnalysisResult: {
+            "ck_website_analysis_results_score",
+            "ck_website_analysis_results_band",
+            "ck_website_analysis_results_narrative_state",
+            "ck_website_analysis_results_ai_score",
+            "ck_website_analysis_results_combined_score",
+            "ck_website_analysis_results_combined_band",
+            "ck_website_analysis_results_ai_status",
         },
     }
     for model, names in expected.items():
@@ -322,6 +381,9 @@ def test_check_constraint_text() -> None:
     assert "parse_failed" in evidence["ck_email_evidence_status"]
     assert "deleted" in evidence["ck_email_evidence_status"]
     assert "deleted_at IS NOT NULL" in evidence["ck_email_evidence_deleted_state"]
+    assert "malicious" in evidence["ck_email_evidence_analyst_verdict"]
+    assert "needs_review" in evidence["ck_email_evidence_analyst_verdict"]
+    assert "analyst_verdict_at IS NOT NULL" in evidence["ck_email_evidence_analyst_verdict_state"]
 
     attachments = texts(EmailAttachment)
     # Q-2: the digest and the decode flag can never disagree.
@@ -341,6 +403,12 @@ def test_check_constraint_text() -> None:
     assert "narrative IS NOT NULL" in analysis["ck_analysis_results_narrative_state"]
     assert "narrative IS NULL" in analysis["ck_analysis_results_narrative_state"]
 
+    website_analysis = texts(WebsiteAnalysisResult)
+    website_narrative = website_analysis["ck_website_analysis_results_narrative_state"]
+    assert "available" in website_narrative
+    assert "narrative IS NOT NULL" in website_narrative
+    assert "narrative IS NULL" in website_narrative
+
 
 def test_indexes_exist_with_the_approved_names() -> None:
     expected = {
@@ -350,6 +418,7 @@ def test_indexes_exist_with_the_approved_names() -> None:
             "ix_email_evidence_status",
             "ix_email_evidence_deleted_at",
             "ix_email_evidence_source",
+            "ix_email_evidence_mailbox_folder",
         },
         ParsedEmail: {"ix_parsed_emails_created_at"},
         EmailAttachment: {
@@ -359,9 +428,16 @@ def test_indexes_exist_with_the_approved_names() -> None:
         AuditEvent: {
             "ix_audit_events_occurred_at",
             "ix_audit_events_email_evidence_id",
+            "ix_audit_events_website_scan_id",
         },
         AnalysisResult: {"ix_analysis_results_email_evidence_id"},
         MailboxCursor: {"ix_mailbox_cursor_folder"},
+        WebsiteScan: {
+            "ix_website_scans_received_at",
+            "ix_website_scans_status",
+            "ix_website_scans_deleted_at",
+        },
+        WebsiteAnalysisResult: {"ix_website_analysis_results_website_scan_id"},
     }
     for model, names in expected.items():
         actual = {index.name for index in _table(model).indexes}
@@ -394,6 +470,77 @@ def test_relationships_are_configured() -> None:
     assert evidence_mapper.relationships["audit_events"].uselist is True
 
     assert parsed_mapper.relationships["attachments"].uselist is True
+
+
+def test_website_scans_columns() -> None:
+    columns = WebsiteScan.__table__.columns
+    assert set(columns.keys()) == {
+        "id",
+        "received_at",
+        "updated_at",
+        "url",
+        "host",
+        "scheme",
+        "status",
+        "failure_reason",
+        "analyst_verdict",
+        "analyst_verdict_at",
+        "deleted_at",
+    }
+    assert columns["url"].nullable is False
+    assert columns["host"].nullable is False
+    assert columns["scheme"].nullable is False
+    assert columns["status"].nullable is False
+    assert columns["failure_reason"].nullable is True
+    assert columns["analyst_verdict"].nullable is True
+    assert columns["analyst_verdict_at"].nullable is True
+    assert columns["deleted_at"].nullable is True
+
+
+def test_website_analysis_results_columns() -> None:
+    columns = WebsiteAnalysisResult.__table__.columns
+    assert set(columns.keys()) == {
+        "id",
+        "website_scan_id",
+        "score",
+        "risk_band",
+        "signals",
+        "intelligence_results",
+        "page_evidence",
+        "narrative",
+        "narrative_status",
+        "narrative_reason",
+        "ai_status",
+        "ai_reason",
+        "ai_score",
+        "ai_findings",
+        "combined_score",
+        "combined_band",
+        "combined_override",
+        "ai_policy_version",
+        "ai_engine_version",
+        "engine_version",
+        "created_at",
+    }
+    assert columns["website_scan_id"].nullable is False
+    assert columns["score"].nullable is False
+    assert columns["risk_band"].nullable is False
+    assert columns["signals"].nullable is False
+    assert columns["ai_status"].nullable is False
+    assert columns["ai_findings"].nullable is False
+    assert columns["combined_score"].nullable is True
+    assert columns["page_evidence"].nullable is True
+    assert columns["narrative"].nullable is True
+    assert columns["narrative_status"].nullable is False
+    assert columns["narrative_reason"].nullable is True
+    assert columns["engine_version"].nullable is False
+
+
+def test_website_scans_relationship_is_one_result_per_scan() -> None:
+    from sqlalchemy import inspect
+
+    mapper = inspect(WebsiteScan)
+    assert mapper.relationships["analysis_result"].uselist is False
 
 
 def test_evidence_row_can_be_built_without_a_database() -> None:

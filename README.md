@@ -5,14 +5,21 @@ email, analyses it in an isolated and non-executing pipeline, enriches it with
 threat intelligence, produces an explainable risk score, and gives an analyst a
 reviewable report backed by an auditable decision trail.
 
+> **Scope: local-only.** PHISHGUARD runs on one operator's machine. The API binds
+> to `127.0.0.1`, the browser runs on the same host, and PostgreSQL is a local
+> service. There is no login and no tenant model, because this use needs
+> neither. The code can be hosted, but hosting is not planned and not supported.
+> Where this file mentions production, it means a build constraint, not a
+> deployment plan.
+
 > **Status: Milestone 2.3.9 remediation.** Backend through the supplementary AI
 > agent and the React/TypeScript frontend are implemented in the working tree.
 > The authoritative architecture is
 > `PHISHGUARD-Milestone-2.3-Architecture-Design-Revision-5.2.2.md`; it takes
-> precedence over all older design documents and status notes. The frontend is
-> not yet delivered through Git (finding F-02). AI investigation uses NVIDIA NIM
-> with Nemotron 3 Ultra and is disabled until `PHISHGUARD_AGENT_ENABLED=true`
-> with a valid key. Use synthetic evidence only when testing the agent.
+> precedence over all older design documents and status notes. AI investigation
+> uses NVIDIA NIM with Nemotron 3 Ultra and is disabled until
+> `PHISHGUARD_AGENT_ENABLED=true` with a valid key. Use synthetic evidence only
+> when testing the agent.
 
 ---
 
@@ -77,7 +84,7 @@ the message is data to be examined, never code that can run.
 | Frontend | React 19, TypeScript, Vite, plain CSS, Lucide SVG icons; fonts self-hosted |
 | Testing | pytest (unit and integration), Vitest, React Testing Library |
 | Packaging | Source archives; Docker Compose provides only the local PostgreSQL service. Application container images are deferred |
-| CI/CD | GitHub Actions: hygiene, backend lint/tests/migrations/pip-audit, secret scan, Dependabot config, and a frontend job that becomes valid once F-02 is resolved |
+| CI/CD | GitHub Actions: hygiene, backend lint/tests/migrations/pip-audit, secret scan, Dependabot config, and a frontend job that runs the tests, type check, build and `npm audit` |
 | AI agent | NVIDIA NIM client behind seven fixed read-only tools; deterministic result remains authoritative |
 
 ## High-level architecture
@@ -160,9 +167,9 @@ deployments are outside the default security model and need a separate review.
 |---|---|
 | Backend | FastAPI app factory with raw `.eml` upload, streaming evidence storage, strict MIME parsing, deterministic scoring, fixed-host threat intelligence, optional NVIDIA NIM narrative, and report/deletion/integrity endpoints; no application authentication |
 | Database | Five tables (`email_evidence`, `parsed_emails`, `email_attachments`, `audit_events`, `analysis_results`) with Alembic migrations and tombstone deletion |
-| Frontend | React/TypeScript/Vite dashboard in `frontend/` with no login screen, self-hosted fonts, and explicit HTTPS API URL in production; untracked in Git (F-02) |
-| Tests | 622 backend tests including integration tests; 98 frontend tests; Ruff, TypeScript, production build, `alembic check` and dependency audits |
-| CI | Hygiene, backend lockfile install, lint, format, unit and integration tests, migration checks, `pip-audit`, secret scan, Dependabot validation, and a frontend job gated on F-02 |
+| Frontend | React/TypeScript/Vite dashboard in `frontend/` with no login screen, self-hosted fonts, and a validated HTTPS API URL for a production build |
+| Tests | 823 backend tests including integration tests; 210 frontend tests; Ruff, TypeScript, production build, `alembic check` and dependency audits |
+| CI | Hygiene, backend lockfile install, lint, format, unit and integration tests, migration checks, `pip-audit`, secret scan, Dependabot validation, and a frontend job |
 | Containers | `docker-compose.yml` provides only the isolated PostgreSQL 16 service. Application images and image scanning are deferred (Revision 5.2.2 §16.9) |
 
 **Authoritative result boundary.** Deterministic score, band, signals, missing
@@ -171,7 +178,7 @@ and cannot change them. Sender-supplied SPF/DKIM/DMARC headers are stored as
 evidence and never interpreted as verified authentication outcomes.
 
 `PHASE2-ARCHITECTURE.md` is a historical planning snapshot and is not a source of
-current requirements. Production deployment is not part of this milestone.
+current requirements. Hosting is not planned; see Scope above.
 
 ## Local use
 
@@ -179,7 +186,8 @@ current requirements. Production deployment is not part of this milestone.
 2. Configure `backend/.env` from `.env.example`. No application token is needed.
 3. Start the backend with `--host 127.0.0.1 --port 8000`.
 4. Start the frontend with `npm ci && npm run dev` from `frontend/`.
-5. Open the frontend, upload a synthetic `.eml`, then load the report by UUID.
+5. Open the frontend, upload a synthetic `.eml`, then open the report from
+   Report history.
 
 The API accepts only explicit loopback Host authorities on the configured port
 and validates browser `Origin` on state-changing requests against the explicit

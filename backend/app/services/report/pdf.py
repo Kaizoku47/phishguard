@@ -56,7 +56,46 @@ for _name, _path in (
         FONT_MONO = _name
 
 NA = "Not available"
-NOT_EVALUATED = "Not evaluated"
+
+
+def signal_status(signal: object) -> tuple[str, str]:
+    """Status and points label for one finding, shared by both PDF tables.
+
+    ``evaluated`` alone does not separate a neutral pass from a failed
+    authentication method that the 30-point cap reduced to zero: both are
+    evaluated with contribution 0. The zero-weight marker keeps severity
+    ``none`` while a capped failure keeps high/medium, so severity separates
+    them without reading the free-text reason. Mirrored by ``signalStatus`` in
+    the web report; keep the two wordings in step.
+    """
+    evaluated = bool(getattr(signal, "evaluated", False))
+    contribution = int(getattr(signal, "contribution", 0) or 0)
+    severity = getattr(signal, "severity", "none")
+    if not evaluated:
+        return ("Not checked — evidence missing", "0 points — not checked")
+    if contribution > 0:
+        return ("Counted in the score", f"{contribution} points")
+    if contribution < 0:
+        return ("Checked — benign", f"{contribution} points")
+    if severity == "none":
+        return ("Checked — neutral", "0 points")
+    return ("Checked — cap reached", "0 points")
+
+
+ANALYST_VERDICT_LABELS = {
+    "malicious": "Malicious",
+    "safe": "Safe",
+    "needs_review": "Needs review",
+}
+
+
+def analyst_verdict_label(value: str | None) -> str:
+    """Human state for the analyst verdict. Mirrored by ``analystVerdictLabel``."""
+    if value is None:
+        return "Not set"
+    return ANALYST_VERDICT_LABELS.get(value, "Not set")
+
+
 NARRATIVE_FALLBACK = (
     "AI-generated narrative is currently unavailable. The deterministic "
     "investigation results are still available."
@@ -363,6 +402,19 @@ class NumberedCanvas(canvas.Canvas):
         self.restoreState()
 
 
+def _ai_engine_summary(analysis: object) -> str:
+    """One line that names the AI state without presenting it as a verdict."""
+    status = str(getattr(analysis, "ai_status", "disabled"))
+    if status == "available":
+        score = getattr(analysis, "ai_score", None) or 0
+        return (
+            f"available, {score} AI point(s), policy "
+            f"{getattr(analysis, 'ai_policy_version', None) or NA}"
+        )
+    reason = getattr(analysis, "ai_reason", None)
+    return status + (f" ({reason})" if reason else "")
+
+
 def render_report_pdf(snapshot: ReportExportSnapshot) -> bytes:
     """Render a validated snapshot into static PDF bytes."""
     buffer = BytesIO()
@@ -407,6 +459,18 @@ def render_report_pdf(snapshot: ReportExportSnapshot) -> bytes:
                 ("Sender", snapshot.metadata.from_address),
                 ("Risk score", f"{snapshot.analysis.score} / 100"),
                 ("Risk band", f"{snapshot.analysis.risk_band} risk band"),
+                (
+                    "Combined risk score",
+                    f"{snapshot.analysis.combined_score or snapshot.analysis.score} / 100 "
+                    f"({snapshot.analysis.combined_band or snapshot.analysis.risk_band} "
+                    "risk band)",
+                ),
+                ("AI engine", _ai_engine_summary(snapshot.analysis)),
+                (
+                    "Analyst verdict",
+                    analyst_verdict_label(snapshot.evidence.analyst_verdict)
+                    + (" (human decision)" if snapshot.evidence.analyst_verdict else ""),
+                ),
                 ("Evidence SHA-256", snapshot.evidence.sha256 or NA),
                 ("Integrity verification", _integrity_label(snapshot)),
             ]
@@ -438,8 +502,8 @@ def render_report_pdf(snapshot: ReportExportSnapshot) -> bytes:
                 [
                     s.id,
                     s.severity,
-                    "Evaluated" if s.evaluated else NOT_EVALUATED,
-                    f"{s.contribution} points" if s.evaluated else "0 points (not evaluated)",
+                    signal_status(s)[0],
+                    signal_status(s)[1],
                 ]
                 for s in snapshot.analysis.signals
             ],
@@ -673,6 +737,43 @@ def render_report_pdf(snapshot: ReportExportSnapshot) -> bytes:
             )
         )
         story.append(Spacer(1, 2 * mm))
+
+    # VirusTotal consensus answers a different question from OTX pulses, so it
+    # gets its own table. Counts only; a digest with no record says so.
+    vt_entries = snapshot.analysis.intelligence.vt_hashes
+    if vt_entries:
+        story.append(Paragraph("Digest consensus (VirusTotal)", BODY))
+        story.append(
+            _grid_table(
+                ["Digest", "Provider", "Flagged", "First submitted", "Submissions", "Label"],
+                [
+                    [
+                        key,
+                        entry.provider,
+                        (
+                            "No record of this digest"
+                            if entry.found is False
+                            else f"{entry.malicious or 0} of {entry.engines_total or 0} engines"
+                        ),
+                        (entry.first_submission_at or "Not available")[:10],
+                        entry.times_submitted,
+                        entry.suggested_threat_label,
+                    ]
+                    for key, entry in vt_entries.items()
+                ],
+                [40 * mm, 24 * mm, 34 * mm, 24 * mm, 18 * mm, 30 * mm],
+            )
+        )
+        story.append(Spacer(1, 2 * mm))
+        story.append(
+            _p(
+                "A VirusTotal lookup sends only the SHA-256 digest, never the file. "
+                "A missing record, zero flagged engines or a provider failure is not a "
+                "clean bill of health.",
+                NOTE,
+            )
+        )
+
     story.append(Paragraph("Lookup status", BODY))
     story.append(
         _grid_table(
@@ -705,8 +806,8 @@ def render_report_pdf(snapshot: ReportExportSnapshot) -> bytes:
                 [
                     s.id,
                     s.severity,
-                    "Evaluated" if s.evaluated else NOT_EVALUATED,
-                    f"{s.contribution} points" if s.evaluated else "0 points (not evaluated)",
+                    signal_status(s)[0],
+                    signal_status(s)[1],
                     s.reason,
                 ]
                 for s in snapshot.analysis.signals
@@ -755,6 +856,17 @@ def render_report_pdf(snapshot: ReportExportSnapshot) -> bytes:
             [
                 ("Risk score", f"{snapshot.analysis.score} / 100"),
                 ("Risk band", snapshot.analysis.risk_band),
+                (
+                    "Combined risk score",
+                    f"{snapshot.analysis.combined_score or snapshot.analysis.score} / 100"
+                    f" ({snapshot.analysis.combined_band or snapshot.analysis.risk_band})",
+                ),
+                ("AI engine", _ai_engine_summary(snapshot.analysis)),
+                (
+                    "Analyst verdict",
+                    analyst_verdict_label(snapshot.evidence.analyst_verdict)
+                    + (" (human decision)" if snapshot.evidence.analyst_verdict else ""),
+                ),
                 ("Evaluated signals", len(evaluated)),
                 ("URLs", len(snapshot.metadata.links)),
                 ("Attachments", len(snapshot.attachments)),
@@ -764,13 +876,23 @@ def render_report_pdf(snapshot: ReportExportSnapshot) -> bytes:
     )
     story.append(Spacer(1, 2 * mm))
     story.append(_p("Limitations", BODY))
-    story.append(
-        _p(
-            "This is automated analysis, not a human analyst conclusion. No "
-            "definitive phishing or malware verdict is issued. Missing or "
-            "unverifiable evidence is not a clean result."
+    if snapshot.evidence.analyst_verdict is None:
+        story.append(
+            _p(
+                "This is automated analysis, not a human analyst conclusion. No "
+                "definitive phishing or malware verdict is issued. Missing or "
+                "unverifiable evidence is not a clean result."
+            )
         )
-    )
+    else:
+        story.append(
+            _p(
+                "The risk score and findings are automated analysis. The analyst "
+                f"verdict ({analyst_verdict_label(snapshot.evidence.analyst_verdict).lower()}) "
+                "is a recorded human decision. It is kept separate and does not "
+                "change the score. Missing or unverifiable evidence is not a clean result."
+            )
+        )
     story.append(
         _p(
             "Recommended analyst actions: verify SPF/DKIM/DMARC at the real "

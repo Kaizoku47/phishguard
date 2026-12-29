@@ -79,6 +79,11 @@ class MailboxPoller:
         self._lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
         self._stop = asyncio.Event()
+        # The most recent failure reason, kept in memory only. The status
+        # endpoint reads it so the panel can say why collection stopped instead
+        # of only that it did. It is a reason code, never a server reply and
+        # never a credential; it is cleared by the next successful cycle.
+        self.last_failure: str | None = None
 
     # -- cursor -------------------------------------------------------------
 
@@ -196,12 +201,18 @@ class MailboxPoller:
             else:
                 logger.warning("mailbox poll failed: %s", exc.reason)
             counters["failed"] += 1
+            self.last_failure = exc.reason
             return counters
         except Exception:  # noqa: BLE001 - a poll must never crash the app
             logger.exception("unexpected mailbox poll failure")
             counters["failed"] += 1
+            self.last_failure = "provider_error"
             return counters
 
+        # A cycle that reached the server clears the previous failure: the
+        # stored credential is still accepted, so the earlier reason no longer
+        # describes the mailbox.
+        self.last_failure = None
         if counters["found"]:
             await self._audit(
                 EVENT_MAILBOX_POLL_COMPLETED,
@@ -252,6 +263,8 @@ class MailboxPoller:
                 self._session_factory,
                 self._semaphore,
                 source=SOURCE_MAILBOX,
+                # Recorded so the inbox can show one folder's mail at a time.
+                mailbox_folder=self._settings.mailbox_folder,
                 # Collection only. The inbox lists the message; the operator
                 # starts its investigation from the UI, which calls
                 # POST /emails/{id}/analyze. Polling therefore costs one fetch

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { fetchIntegrity, toApiError } from '../../api/client';
 import type { IntegrityStatus } from '../../api/types';
 import { safeApiMessage } from '../../utils/api-messages';
+import ErrorMessage from '../ErrorMessage';
 
 type IntegrityState =
   | { status: 'loading' }
@@ -36,6 +37,7 @@ export default function EvidenceIntegritySection({
         if (!active || controller.signal.aborted) return;
         if (error instanceof DOMException && error.name === 'AbortError') return;
         const apiError = toApiError(error);
+        // toApiError never exposes raw detail; the client logs it already.
         setState({ status: 'error', message: safeApiMessage(apiError.status, apiError.kind) });
       });
     return () => {
@@ -68,10 +70,7 @@ export default function EvidenceIntegritySection({
       </dl>
 
       {state.status === 'error' && (
-        <div className="feedback feedback--error" role="status">
-          <strong>Integrity status unavailable</strong>
-          <p>{state.message}</p>
-        </div>
+        <ErrorMessage title="Integrity status unavailable" message={state.message} />
       )}
 
       <p className="panel-note">

@@ -3,12 +3,13 @@
 > **Status: implementation through Milestone 2.3.9.** Backend, five-table
 > database, parsing, deterministic analysis, threat intelligence, optional AI
 > agent and React frontend exist. Sections 1–11 describe repository conventions;
-> section 12 records current production configuration. Where earlier wording
-> describes "planned" tooling, the implemented toolchain is: Ruff, pytest,
-> Vitest, TypeScript, Alembic and pip-audit. Authoritative design:
-> `PHISHGUARD-Milestone-2.3-Architecture-Design-Revision-5.2.2.md`.
+> section 12 records the configuration the code enforces for a local install.
+> Where earlier wording describes "planned" tooling, the implemented toolchain
+> is: Ruff, pytest, Vitest, TypeScript, Alembic and pip-audit. Authoritative
+> design: `PHISHGUARD-Milestone-2.3-Architecture-Design-Revision-5.2.2.md`.
 > Redis, Celery, queues, background workers, mypy, Bandit, ESLint and Playwright
-> are not in use. The frontend remains untracked in Git (F-02).
+> are not in use. The frontend is tracked in Git; finding F-02 closed on
+> 2026-12-08.
 
 ## Contents
 
@@ -180,9 +181,8 @@ The backend job provisions an isolated PostgreSQL 16 service for its integration
 phase. It uses throwaway workflow-local credentials and exposes no repository
 secrets. Unit tests run separately before database tests.
 
-Frontend tests, TypeScript checking, production build and `npm audit` are
-defined as a dedicated CI job; that job fails until the frontend is delivered
-through Git (F-02), so no false frontend acceptance is reported. Backend CI
+Frontend tests, TypeScript checking, production build and `npm audit` run as a
+dedicated CI job on every push and pull request. Backend CI
 installs from `requirements.lock.txt` and runs `pip-audit` on the frozen closure.
 Container scanning is not implemented: no application Dockerfile exists and
 container work is deferred under Revision 5.2.2 §16.9. All jobs run with
@@ -265,10 +265,12 @@ Notes for operators:
 - Polling is one cycle at a time. The cursor advances per message, so a restart
   or a transient failure never skips a message, and a digest check prevents a
   duplicate when the folder is re-scanned.
-- **A first connection starts at the newest message**, not at the oldest. On a
-  large mailbox, walking history first means hours of old mail before today's;
-  set `PHISHGUARD_MAILBOX_IMPORT_HISTORY=true` to backfill instead. Backfill is
-  paced by `PHISHGUARD_MAILBOX_MAX_PER_POLL` and safe to interrupt.
+- **A first connection backfills by default**, so the whole folder is collected
+  from the oldest message forward. Backfill is paced by
+  `PHISHGUARD_MAILBOX_MAX_PER_POLL` and safe to interrupt. Set
+  `PHISHGUARD_MAILBOX_IMPORT_HISTORY=false` to start at the newest message
+  instead, so a large mailbox does not spend hours crawling its own history
+  before reaching today's mail.
 - Folder names are sent as IMAP quoted strings, so `[Gmail]/All Mail` and other
   names containing spaces or brackets work.
 - The manual, end-to-end checklist lives in
@@ -412,13 +414,13 @@ rather than in chat, so the reasoning survives. Architecture questions go to
 
 ## 12. Production configuration and deployment readiness
 
-This section is the current deployment guidance. Where the "status" banner at
-the top of this document describes a foundation-only repository, this section
-describes the implemented application as of Milestone 2.3.9 Pass 4.
+**Scope: local-only.** PHISHGUARD runs on one operator's machine and hosting is
+not planned. This section is not a hosting plan: it records the configuration
+the code enforces so that a build or a local run stays safe. A hosted deployment
+would be a separate decision with its own security review.
 
-No public deployment exists. No real frontend or API hostname has been chosen.
-Every hostname below is a reserved example value; the owner supplies the real
-ones when deployment is planned.
+No public deployment exists and none is planned. No real frontend or API
+hostname has been chosen. Every hostname below is a reserved example value.
 
 ### 12.1 Development environment
 
