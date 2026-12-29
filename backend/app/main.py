@@ -25,6 +25,8 @@ from app.core.exceptions import (
     AnalysisNotPerformedError,
     EmptyPayloadError,
     EvidenceStorageError,
+    InvestigationBlockedError,
+    InvestigationFailedError,
     NotFoundError,
     ParsingNotCompleteError,
     PayloadTooLargeError,
@@ -34,6 +36,8 @@ from app.core.exceptions import (
 from app.core.logging import configure_logging
 from app.core.request_guard import local_request_guard
 from app.db.session import create_engine, create_session_factory, dispose_engine
+from app.services import runtime_settings
+from app.services.analysis.preflight import blocked_detail
 from app.services.evidence import EvidenceStore
 from app.services.ingestion import run_startup_recovery
 from app.services.mailbox import credentials as mailbox_credentials
@@ -119,6 +123,19 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             stored = None
     if stored is not None:
         effective = settings_with_credentials(settings, stored)
+
+    # Provider keys saved from the Settings page live in their own 0600 file.
+    # The same test guard applies: a test run never reads the operator's real
+    # file through the default path.
+    app.state.base_settings = effective
+    uses_default_settings_file = settings.runtime_settings_path is None
+    if not (settings.environment == "test" and uses_default_settings_file):
+        try:
+            runtime = runtime_settings.load(runtime_settings.settings_path(settings))
+        except runtime_settings.RuntimeSettingsError:
+            logger.warning("stored settings are unreadable; using defaults")
+            runtime = runtime_settings.RuntimeSettings()
+        effective = runtime_settings.apply_runtime(effective, runtime)
     app.state.settings = effective
 
     # Optional mailbox ingestion. It never blocks startup: the first cycle runs
@@ -175,7 +192,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             CORSMiddleware,
             allow_origins=resolved.cors_origins,
             allow_credentials=False,
-            allow_methods=["GET", "POST", "PUT"],
+            allow_methods=["GET", "POST", "PUT", "DELETE"],
             allow_headers=["Content-Type"],
         )
 
@@ -215,6 +232,18 @@ def _register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(AnalysisNotPerformedError)
     async def _handle_not_analysed(_: Request, exc: Exception) -> JSONResponse:
         return _fixed(409, "Analysis has not been performed yet.")
+
+    @app.exception_handler(InvestigationFailedError)
+    async def _handle_investigation_failed(_: Request, exc: Exception) -> JSONResponse:
+        logger.warning("investigation failed: a scoring engine did not complete")
+        return _fixed(503, "Investigation failed.")
+
+    @app.exception_handler(InvestigationBlockedError)
+    async def _handle_investigation_blocked(
+        _: Request, exc: InvestigationBlockedError
+    ) -> JSONResponse:
+        logger.warning("investigation blocked by preflight: %s:%s", exc.provider, exc.reason)
+        return _fixed(503, blocked_detail(exc.provider, exc.reason))
 
     @app.exception_handler(PayloadTooLargeError)
     async def _handle_too_large(_: Request, exc: Exception) -> JSONResponse:

@@ -1,16 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  analyseThenFetchInvestigation,
+  analyzeEmail,
   fetchInvestigation,
+  fetchInvestigationStage,
   toApiError,
   type ApiError,
 } from '../api/client';
-import type { InvestigationBundle } from '../api/types';
+import { isInvestigationStage, type InvestigationBundle, type InvestigationStage } from '../api/types';
 
 export type ReportState =
   | { status: 'idle' }
   | { status: 'validated'; uuid: string }
-  | { status: 'loading'; uuid: string }
+  | { status: 'loading'; uuid: string; stage?: InvestigationStage }
   | { status: 'loaded'; uuid: string; bundle: InvestigationBundle }
   | { status: 'error'; uuid: string; error: ApiError };
 
@@ -40,13 +41,52 @@ export function useInvestigationReport(): InvestigationController {
   }, [cancel]);
 
   const run = useCallback(
-    async (uuid: string, fetchBundle: (uuid: string, signal: AbortSignal) => Promise<InvestigationBundle>) => {
+    async (uuid: string, mode: 'load' | 'investigate') => {
       cancel();
       const active = new AbortController();
       controller.current = active;
-      setState({ status: 'loading', uuid });
+      const initialStage: InvestigationStage = mode === 'investigate' ? 'preflight' : 'report';
+      setState({ status: 'loading', uuid, stage: initialStage });
+      let polling = mode === 'investigate';
+      let timer: number | undefined;
+      const stopPolling = () => {
+        polling = false;
+        if (timer !== undefined) window.clearTimeout(timer);
+      };
+      const pollStage = async () => {
+        if (!polling || active.signal.aborted) return;
+        try {
+          const next = await fetchInvestigationStage(uuid, active.signal);
+          if (polling && isInvestigationStage(next)) {
+            setState((previous) =>
+              previous.status === 'loading' && previous.uuid === uuid
+                ? { ...previous, stage: next }
+                : previous,
+            );
+          }
+        } catch {
+          // Stage text is best effort and never changes the result state.
+        }
+        if (polling && !active.signal.aborted) {
+          timer = window.setTimeout(() => void pollStage(), 350);
+        }
+      };
       try {
-        const bundle = await fetchBundle(uuid, active.signal);
+        let bundle: InvestigationBundle;
+        if (mode === 'investigate') {
+          void pollStage();
+          await analyzeEmail(uuid, active.signal);
+          stopPolling();
+          if (active.signal.aborted) return;
+          setState((previous) =>
+            previous.status === 'loading' && previous.uuid === uuid
+              ? { ...previous, stage: 'report' }
+              : previous,
+          );
+          bundle = await fetchInvestigation(uuid, active.signal);
+        } else {
+          bundle = await fetchInvestigation(uuid, active.signal);
+        }
         if (active.signal.aborted) return;
         setState({ status: 'loaded', uuid, bundle });
       } catch (error) {
@@ -55,17 +95,15 @@ export function useInvestigationReport(): InvestigationController {
         }
         setState({ status: 'error', uuid, error: toApiError(error) });
       } finally {
+        stopPolling();
         if (controller.current === active) controller.current = null;
       }
     },
     [cancel],
   );
 
-  const load = useCallback((uuid: string) => run(uuid, fetchInvestigation), [run]);
-  const investigate = useCallback(
-    (uuid: string) => run(uuid, analyseThenFetchInvestigation),
-    [run],
-  );
+  const load = useCallback((uuid: string) => run(uuid, 'load'), [run]);
+  const investigate = useCallback((uuid: string) => run(uuid, 'investigate'), [run]);
 
   useEffect(() => cancel, [cancel]);
 

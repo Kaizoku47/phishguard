@@ -76,6 +76,16 @@ class AnalysisResult(Base):
             "OR (narrative_status <> 'available' AND narrative IS NULL)",
             name="narrative_state",
         ),
+        CheckConstraint("ai_score BETWEEN 0 AND 100", name="ai_score"),
+        CheckConstraint("combined_score BETWEEN 0 AND 100", name="combined_score"),
+        CheckConstraint(
+            "combined_band IS NULL OR combined_band IN ('low','medium','high','critical')",
+            name="combined_band",
+        ),
+        CheckConstraint(
+            "ai_status IN ('disabled','available','unavailable','failed')",
+            name="ai_status",
+        ),
         Index("ix_analysis_results_email_evidence_id", "email_evidence_id"),
     )
 
@@ -104,6 +114,21 @@ class AnalysisResult(Base):
     # A short sanitised reason, so "unavailable" can be told apart from
     # "not yet produced".
     narrative_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # The AI scoring engine. Additive: score/risk_band above stay deterministic.
+    # ai_score is 0-25 (capped); NULL when AI did not run or failed.
+    ai_status: Mapped[str] = mapped_column(
+        String(24), nullable=False, server_default=text("'disabled'")
+    )
+    ai_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ai_score: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+    ai_findings: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    combined_score: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+    combined_band: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    combined_override: Mapped[str | None] = mapped_column(String(48), nullable=True)
+    ai_policy_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    ai_engine_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
     # The provenance of the score.
     engine_version: Mapped[str] = mapped_column(String(32), nullable=False)
     created_at: Mapped[DateTime] = mapped_column(

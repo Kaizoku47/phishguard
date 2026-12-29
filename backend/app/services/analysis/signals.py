@@ -149,6 +149,11 @@ EXECUTABLE_EXTENSIONS: frozenset[str] = frozenset(
         "cpl",
     }
 )
+# Engine consensus is correlated, not independent, and one to three flags are
+# routinely adware/PUA noise on legitimate files. Five is the lowest count that
+# is worth scoring as evidence rather than research curiosity.
+VT_DETECTION_THRESHOLD = 5
+
 DECOY_EXTENSIONS: frozenset[str] = frozenset(
     {
         "pdf",
@@ -319,13 +324,59 @@ SIGNAL_CATEGORY: dict[str, str] = {
     "url_ip_literal": "url",
     "url_shortener": "url",
     "url_reputation_hit": "url",
+    "vt_url_reputation_hit": "url",
     "punycode_host": "url",
     "suspicious_tld": "url",
     "deceptive_domain_keyword": "url",
     "anchor_text_brand_mismatch": "url",
+    # Website-scanner ids. Shared with the email table so Signal.category works
+    # for both scanners without a second dataclass.
+    "userinfo_in_url": "url",
+    "lookalike_domain": "url",
+    "many_subdomains": "url",
+    "unusual_port": "url",
+    "http_scheme": "url",
+    "long_url": "url",
+    "lookalike_mixed_script": "url",
+    "url_encoded_trick": "url",
+    "url_open_redirect_parameter": "url",
+    "url_suspicious_download": "url",
+    "page_login_form": "page",
+    "page_external_form_action": "page",
+    "page_meta_refresh": "page",
+    "page_brand_claim_mismatch": "page",
+    "page_hidden_form_fields": "page",
+    "page_password_form_get": "page",
+    "page_many_external_scripts_frames": "page",
+    "page_redirect_cross_domain": "page",
+    "page_redirect_to_ip": "page",
+    "page_redirect_shortener": "page",
+    "page_hidden_login_form": "page",
+    "page_external_iframe": "page",
+    "page_suspicious_event_handler": "page",
+    "page_script_obfuscation": "page",
+    "page_script_dynamic_loading": "page",
+    "page_script_redirect": "page",
+    "page_script_credential_collection": "page",
+    "page_embedded_suspicious_url": "page",
+    "page_brand_external_resources": "page",
+    "page_css_deceptive_content": "page",
+    "image_brand_impersonation": "image",
+    "image_credential_request": "image",
+    "image_payment_request": "image",
+    "image_security_alert": "image",
+    "image_suspicious_instruction": "image",
+    "tls_cert_new": "page",
+    "tls_hostname_mismatch": "page",
+    "domain_nxdomain": "domain",
+    "domain_no_mail_records": "domain",
+    "free_hosting_platform": "domain",
+    "random_domain_label": "domain",
+    "corroborated_website_risk": "domain",
     "attachment_type_mismatch": "attachment",
     "archive_attachment": "attachment",
     "attachment_risky_extension": "attachment",
+    "attachment_hash_reputation_hit": "attachment",
     "html_form_count": "content",
     "missing_date": "content",
     "newly_registered_domain": "domain",
@@ -945,7 +996,9 @@ def benign_list_unsubscribe_signal(parsed: Any, attachments: Any = None) -> Sign
     )
 
 
-def url_reputation_signal(parsed: Any, intelligence: Any = None) -> Signal | None:
+def url_reputation_signal(
+    parsed: Any, intelligence: Any = None, attachments: Any = None
+) -> Signal | None:
     """A body URL is recorded in active threat-intelligence pulses."""
     entries = _get(intelligence, "urls") or {}
     if not isinstance(entries, dict):
@@ -969,7 +1022,112 @@ def url_reputation_signal(parsed: Any, intelligence: Any = None) -> Signal | Non
     return None
 
 
-def newly_registered_domain_signal(parsed: Any, intelligence: Any = None) -> Signal | None:
+def attachment_hash_reputation_signal(
+    parsed: Any, intelligence: Any = None, attachments: Any = None
+) -> Signal | None:
+    """An attachment's recorded SHA-256 digest is known to a provider.
+
+    Two digest providers are read here and they answer different questions. OTX
+    reports community pulses. VirusTotal reports how many independent engines
+    flagged the file, which is the stronger evidence when the file is known and
+    proves nothing when it is not.
+
+    Only the digest that parsing already computed is looked up. The file itself
+    is never opened, decoded, executed or uploaded here, and the message is not
+    modified. Neither provider gives a verdict: a match is provider evidence
+    about the exact digest, and a message can carry bytes no provider has seen.
+    """
+    pulses = _get(intelligence, "hashes") or {}
+    if not isinstance(pulses, dict):
+        pulses = {}
+    consensus = _get(intelligence, "vt_hashes") or {}
+    if not isinstance(consensus, dict):
+        consensus = {}
+
+    matches: list[tuple[str, str, int, int, int]] = []
+    for item in attachments or []:
+        digest = _get(item, "sha256")
+        if not isinstance(digest, str):
+            continue
+        normalized = digest.strip().lower()
+        pulse_count = 0
+        entry = pulses.get(normalized)
+        if isinstance(entry, dict):
+            count = entry.get("pulse_count")
+            if isinstance(count, int) and not isinstance(count, bool) and count > 0:
+                pulse_count = count
+        malicious = total = 0
+        engine_entry = consensus.get(normalized)
+        if isinstance(engine_entry, dict):
+            flagged = engine_entry.get("malicious")
+            engines = engine_entry.get("engines_total")
+            if (
+                isinstance(flagged, int)
+                and not isinstance(flagged, bool)
+                and flagged >= VT_DETECTION_THRESHOLD
+                and isinstance(engines, int)
+                and not isinstance(engines, bool)
+                and engines > 0
+            ):
+                malicious, total = flagged, engines
+        if pulse_count or malicious:
+            matches.append(
+                (
+                    normalized,
+                    (_get(item, "filename") or "").strip(),
+                    pulse_count,
+                    malicious,
+                    total,
+                )
+            )
+    if not matches:
+        return None
+    # Deterministic: the digest sort makes the reported attachment independent of
+    # the order the attachment rows happened to be read in.
+    matches.sort()
+    digest, filename, pulse_count, malicious, total = matches[0]
+    label = f"the attachment {filename}" if filename else f"an attachment with digest {digest}"
+    others = (
+        f" ({len(matches) - 1} other attachment(s) in this message also matched)"
+        if len(matches) > 1
+        else ""
+    )
+    # Engine consensus is named first when both providers matched, because it is
+    # the stronger evidence; the pulse count then adds campaign context.
+    findings: list[str] = []
+    if malicious:
+        findings.append(f"{malicious} of {total} engines flagged its digest")
+    if pulse_count:
+        findings.append(f"it appears in {pulse_count} threat-intelligence pulse(s)")
+    entry = consensus.get(digest) if malicious else None
+    detail = ""
+    if isinstance(entry, dict):
+        first_seen = entry.get("first_submission_at")
+        if isinstance(first_seen, str) and first_seen:
+            detail += f" It was first submitted to the engine set on {first_seen[:10]}."
+        submitted = entry.get("times_submitted")
+        if isinstance(submitted, int) and not isinstance(submitted, bool) and submitted > 0:
+            detail += f" It has been submitted {submitted} time(s)."
+        family = entry.get("suggested_threat_label")
+        if isinstance(family, str) and family:
+            detail += f" The provider's suggested label is {family[:80]}."
+    return Signal(
+        id="attachment_hash_reputation_hit",
+        severity=SEVERITY_HIGH,
+        contribution=SIGNAL_WEIGHTS["attachment_hash_reputation_hit"],
+        reason=(
+            f"The SHA-256 digest of {label}{others}: {' and '.join(findings)}. Only the "
+            "digest recorded during parsing was looked up; the file was not opened, "
+            "executed or uploaded. This is provider evidence that the exact digest was "
+            f"reported in threat data, not a malware verdict.{detail}"
+        ),
+        evaluated=True,
+    )
+
+
+def newly_registered_domain_signal(
+    parsed: Any, intelligence: Any = None, attachments: Any = None
+) -> Signal | None:
     """The sender's registrable domain was registered very recently."""
     registrations = _get(intelligence, "registrations") or {}
     if not isinstance(registrations, dict):
@@ -1008,7 +1166,9 @@ def newly_registered_domain_signal(parsed: Any, intelligence: Any = None) -> Sig
     return None
 
 
-def benign_domain_whitelisted_signal(parsed: Any, intelligence: Any = None) -> Signal | None:
+def benign_domain_whitelisted_signal(
+    parsed: Any, intelligence: Any = None, attachments: Any = None
+) -> Signal | None:
     """The sender domain is listed as a whitelisted/popular domain by the provider."""
     domains = _get(intelligence, "domains") or {}
     if not isinstance(domains, dict):
@@ -1045,16 +1205,19 @@ def benign_domain_whitelisted_signal(parsed: Any, intelligence: Any = None) -> S
 # absent, which means no contribution at all.
 INTELLIGENCE_SIGNAL_FUNCTIONS = (
     url_reputation_signal,
+    attachment_hash_reputation_signal,
     newly_registered_domain_signal,
     benign_domain_whitelisted_signal,
 )
 
 
-def evaluate_intelligence_signals(parsed: Any, intelligence: Any) -> list[Signal]:
+def evaluate_intelligence_signals(
+    parsed: Any, intelligence: Any, attachments: Any = None
+) -> list[Signal]:
     """Evaluate provider-evidence signals in deterministic order."""
     signals: list[Signal] = []
     for function in INTELLIGENCE_SIGNAL_FUNCTIONS:
-        signal = function(parsed, intelligence)
+        signal = function(parsed, intelligence, attachments)
         if signal is not None:
             signals.append(signal)
     return signals

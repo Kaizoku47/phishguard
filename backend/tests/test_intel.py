@@ -26,6 +26,7 @@ from app.services.analysis.intel import (
     lookup_dns,
     lookup_domain,
     lookup_hash,
+    lookup_vt_hash,
 )
 from pydantic import SecretStr
 
@@ -42,6 +43,11 @@ def make_settings(**overrides: Any) -> Settings:
         # makes a request; those tests turn them on explicitly.
         "PHISHGUARD_DNS_CHECKS_ENABLED": False,
         "PHISHGUARD_GEO_ENABLED": False,
+        # Digest reputation from a second provider is opt-in, so no test reaches
+        # it by accident.
+        "PHISHGUARD_VT_ENABLED": False,
+        "PHISHGUARD_VT_API_KEY": None,
+        "PHISHGUARD_VT_MIN_INTERVAL_SECONDS": 1.0,
     }
     values.update(overrides)
     return Settings(_env_file=None, **values)  # type: ignore[arg-type]
@@ -158,7 +164,13 @@ class FakeContext:
 # a failure, which is what makes the SSRF guard testable rather than aspirational.
 # cloudflare-dns.com is the DNS-over-HTTPS resolver used only for the sender MX
 # question, and openipdata.org answers only about the mail host address.
-ALLOWED_HOSTS = {OTX_HOST, intel.RDAP_BOOTSTRAP_HOST, intel.DNS_DOH_HOST, intel.GEO_HOST}
+ALLOWED_HOSTS = {
+    OTX_HOST,
+    intel.RDAP_BOOTSTRAP_HOST,
+    intel.DNS_DOH_HOST,
+    intel.GEO_HOST,
+    intel.VT_HOST,
+}
 
 
 @pytest.fixture(autouse=True)
@@ -170,6 +182,7 @@ def isolated_intel(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(intel, "MIN_REQUEST_INTERVAL_SECONDS", 0.0)
     monkeypatch.setattr(intel, "RDAP_MIN_INTERVAL_SECONDS", 0.0)
     monkeypatch.setattr(intel, "_LAST_REQUEST_MONOTONIC", None)
+    monkeypatch.setattr(intel, "_VT_LAST_REQUEST_MONOTONIC", None)
 
 
 def patch_network(
@@ -389,9 +402,19 @@ def test_no_other_provider_or_runtime_dependency_is_introduced() -> None:
 
     source = Path(intel.__file__).read_text().lower()
     env = (repo_root / ".env.example").read_text().lower()
-    for provider in ("virustotal", "urlscan", "abuseipdb"):
+    # VirusTotal is now a deliberate second provider for attachment digests
+    # only. The guard changed shape rather than disappearing: the other
+    # providers stay out, and the VT entry point may only ever receive a hash.
+    for provider in ("urlscan", "abuseipdb"):
         assert provider not in source
         assert provider not in env
+    assert "virustotal" in source
+    assert intel.VT_HASH_PATH.endswith("/files/{indicator}")
+    # The only URL builder for VT formats a digest into the path; no path,
+    # field or parameter can carry attachment bytes.
+    vt_section = source.split("vt_hash_path", 1)[1]
+    assert "post" not in vt_section.split("def _cache_key", 1)[0]
+    assert "files/upload" not in source
 
 
 # -- Adapter -----------------------------------------------------------------
@@ -1355,3 +1378,201 @@ def test_url_indicator_is_percent_encoded_and_bounded() -> None:
         intel._normalize_url("file:///etc/passwd")
     with pytest.raises(IntelligenceUnavailableError):
         intel._normalize_url("https://example.com/" + "a" * 3000)
+
+
+# -- VirusTotal digest reputation -------------------------------------------
+#
+# VirusTotal answers a different question from OTX: how many engines flagged
+# the file. These tests pin the two things that must never change — only a
+# digest is ever in the request, and absence is an answer rather than a
+# clean verdict.
+
+
+def _vt_payload(
+    malicious: int = 12,
+    harmless: int = 50,
+    undetected: int = 9,
+    suspicious: int = 0,
+    **attributes: Any,
+) -> dict[str, Any]:
+    merged: dict[str, Any] = {
+        "last_analysis_stats": {
+            "malicious": malicious,
+            "suspicious": suspicious,
+            "harmless": harmless,
+            "undetected": undetected,
+        },
+        "first_submission_date": 1765000000,
+        "times_submitted": 42,
+        "reputation": -85,
+        "popular_threat_classification": {"suggested_threat_label": "trojan.invoice"},
+    }
+    merged.update(attributes)
+    return {"data": {"attributes": merged}}
+
+
+def test_vt_lookup_sends_only_a_digest(monkeypatch: pytest.MonkeyPatch) -> None:
+    digest = "a" * 64
+    connection = FakeConnection(http_response(200, _vt_payload()))
+    patch_network(monkeypatch, connection)
+    settings = make_settings(PHISHGUARD_VT_ENABLED=True, PHISHGUARD_VT_API_KEY="test-vt-key")
+
+    entry = lookup_vt_hash(digest, settings)
+
+    assert entry["provider"] == "virustotal"
+    assert entry["found"] is True
+    assert entry["malicious"] == 12
+    assert entry["engines_total"] == 71
+    assert entry["times_submitted"] == 42
+    assert entry["suggested_threat_label"] == "trojan.invoice"
+    assert entry["first_submission_at"].startswith("2025-")
+
+    # The request is a GET for the digest path with the key in a header. No
+    # filename, no attachment body, no multipart payload can appear.
+    assert connection.sent.startswith(b"GET /api/v3/files/" + digest.encode())
+    assert b"Host: www.virustotal.com" in connection.sent
+    assert b"x-apikey: test-vt-key" in connection.sent
+    assert b"invoice" not in connection.sent.lower()
+    assert connection.sent.count(b"GET ") == 1
+    assert b"POST" not in connection.sent
+
+
+def test_vt_missing_record_is_an_answer_and_is_cached(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = FakeConnection(http_response(404, {"error": {"code": "NotFoundError"}}))
+    patch_network(monkeypatch, connection)
+    settings = make_settings(PHISHGUARD_VT_ENABLED=True, PHISHGUARD_VT_API_KEY="test-vt-key")
+
+    first = lookup_vt_hash("b" * 64, settings)
+    second = lookup_vt_hash("b" * 64, settings)
+
+    assert first == {"provider": "virustotal", "found": False}
+    assert second == first
+    # "No record" is a normal answer, so it is cached instead of burning quota.
+    assert connection.sent.count(b"GET ") == 1
+
+
+def test_vt_without_a_key_reports_unconfigured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = FakeConnection(http_response(200, _vt_payload()))
+    patch_network(monkeypatch, connection)
+    settings = make_settings(PHISHGUARD_VT_ENABLED=True)
+
+    with pytest.raises(IntelligenceUnavailableError) as exc:
+        lookup_vt_hash("c" * 64, settings)
+    assert exc.value.reason == "api_key_not_configured"
+    assert connection.sent == b""
+
+
+@pytest.mark.parametrize(
+    "stats",
+    [
+        {"malicious": "12"},
+        {"malicious": -1},
+        {"malicious": True},
+    ],
+)
+def test_vt_malformed_counts_are_refused(
+    monkeypatch: pytest.MonkeyPatch, stats: dict[str, Any]
+) -> None:
+    payload = {"data": {"attributes": {"last_analysis_stats": stats}}}
+    connection = FakeConnection(http_response(200, payload))
+    patch_network(monkeypatch, connection)
+    settings = make_settings(PHISHGUARD_VT_ENABLED=True, PHISHGUARD_VT_API_KEY="test-vt-key")
+
+    with pytest.raises(IntelligenceUnavailableError) as exc:
+        lookup_vt_hash("d" * 64, settings)
+    assert exc.value.reason == "malformed_response"
+    assert intel._CACHE == {}
+
+
+def test_vt_payload_without_attributes_is_malformed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = FakeConnection(http_response(200, {"data": {}}))
+    patch_network(monkeypatch, connection)
+
+    with pytest.raises(IntelligenceUnavailableError) as exc:
+        lookup_vt_hash(
+            "e" * 64,
+            make_settings(PHISHGUARD_VT_ENABLED=True, PHISHGUARD_VT_API_KEY="test-vt-key"),
+        )
+    assert exc.value.reason == "malformed_response"
+
+
+def test_vt_quota_error_is_reported_not_guessed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = FakeConnection(http_response(429, {"error": {"code": "QuotaExceededError"}}))
+    patch_network(monkeypatch, connection)
+    settings = make_settings(PHISHGUARD_VT_ENABLED=True, PHISHGUARD_VT_API_KEY="test-vt-key")
+
+    with pytest.raises(IntelligenceUnavailableError) as exc:
+        lookup_vt_hash("f" * 64, settings)
+    assert exc.value.reason == "provider_rate_limited"
+
+
+def test_vt_pacing_waits_the_configured_interval(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+    clock = [1000.0]
+    monkeypatch.setattr(intel.time, "sleep", lambda seconds: sleeps.append(seconds))
+    monkeypatch.setattr(intel.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(intel, "_VT_LAST_REQUEST_MONOTONIC", None)
+    settings = make_settings(PHISHGUARD_VT_MIN_INTERVAL_SECONDS=15.0)
+
+    intel._wait_for_vt_pace(settings)
+    clock[0] += 4.0
+    intel._wait_for_vt_pace(settings)
+
+    assert sleeps == [11.0]
+
+
+def test_vt_is_silent_when_the_switch_is_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    connection = FakeConnection(http_response(200, _vt_payload()))
+    patch_network(monkeypatch, connection)
+    settings = make_settings(PHISHGUARD_OTX_API_KEY="test-otx-key")
+    attachments = [SimpleNamespace(sha256="1" * 64)]
+
+    result = collect_intelligence(
+        SimpleNamespace(from_address="a@example.com", links=[]), attachments, settings
+    )
+
+    assert result.vt_hashes == {}
+    assert not [item for item in result.missing if item["target"].startswith("virustotal:")]
+
+
+def test_otx_is_silent_when_the_switch_is_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    connection = FakeConnection(http_response(200, _vt_payload()))
+    patch_network(monkeypatch, connection)
+    settings = make_settings(PHISHGUARD_OTX_API_KEY="test-otx-key", PHISHGUARD_OTX_ENABLED=False)
+
+    result = collect_intelligence(
+        SimpleNamespace(from_address="a@example.com", links=[]), [], settings
+    )
+
+    assert result.domains == {}
+    assert not [item for item in result.missing if item["target"].startswith("otx:")]
+
+
+def test_vt_is_capped_and_records_the_overflow(monkeypatch: pytest.MonkeyPatch) -> None:
+    connection = FakeConnection(http_response(200, _vt_payload()))
+    patch_network(monkeypatch, connection)
+    settings = make_settings(PHISHGUARD_VT_ENABLED=True, PHISHGUARD_VT_API_KEY="test-vt-key")
+    attachments = [SimpleNamespace(sha256=f"{index:064x}") for index in range(1, 5)]
+
+    result = collect_intelligence(
+        SimpleNamespace(from_address="a@example.com", links=[]), attachments, settings
+    )
+
+    assert len(result.vt_hashes) == intel.VT_MAX_LOOKUPS
+    # Duplicates collapse, so a message with the same file twice spends one
+    # lookup rather than two.
+    for digest in result.vt_hashes:
+        assert digest in {f"{index:064x}" for index in range(1, 5)}
+    over = [item for item in result.missing if item["reason"] == "lookup_limit_reached"]
+    assert over
+    assert all(item["target"].startswith("virustotal:hashes:") for item in over)

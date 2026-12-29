@@ -71,6 +71,22 @@ def test_approved_origin_can_preflight_content_type() -> None:
     assert "*" not in response.headers["access-control-allow-origin"]
 
 
+def test_approved_origin_can_preflight_delete_for_website_history() -> None:
+    """Deleting a website scan sends DELETE with a JSON body from the UI."""
+    with TestClient(_cors_app()) as client:
+        response = client.options(
+            "/api/v1/websites/2be4ac10-85bd-447b-8ef2-c8f7f1a3ad03",
+            headers={
+                "Origin": "http://localhost:5173",
+                "Access-Control-Request-Method": "DELETE",
+                "Access-Control-Request-Headers": "Content-Type",
+            },
+        )
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == "http://localhost:5173"
+    assert "DELETE" in response.headers["access-control-allow-methods"]
+
+
 def test_unapproved_origin_gets_no_permission() -> None:
     with TestClient(_cors_app()) as client:
         response = client.options(

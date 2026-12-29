@@ -167,6 +167,7 @@ Resolved versions pinned in `requirements.lock.txt` for Python 3.12:
 | starlette | 1.10.0 |
 | pydantic | 2.14.3 |
 | pydantic-settings | 2.16.2 |
+| pillow | 13.0.0 |
 | SQLAlchemy | 2.0.57 |
 | uvicorn | 0.54.0 |
 | pytest | 9.2.0 |

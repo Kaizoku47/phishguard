@@ -402,6 +402,19 @@ class NumberedCanvas(canvas.Canvas):
         self.restoreState()
 
 
+def _ai_engine_summary(analysis: object) -> str:
+    """One line that names the AI state without presenting it as a verdict."""
+    status = str(getattr(analysis, "ai_status", "disabled"))
+    if status == "available":
+        score = getattr(analysis, "ai_score", None) or 0
+        return (
+            f"available, {score} AI point(s), policy "
+            f"{getattr(analysis, 'ai_policy_version', None) or NA}"
+        )
+    reason = getattr(analysis, "ai_reason", None)
+    return status + (f" ({reason})" if reason else "")
+
+
 def render_report_pdf(snapshot: ReportExportSnapshot) -> bytes:
     """Render a validated snapshot into static PDF bytes."""
     buffer = BytesIO()
@@ -446,6 +459,13 @@ def render_report_pdf(snapshot: ReportExportSnapshot) -> bytes:
                 ("Sender", snapshot.metadata.from_address),
                 ("Risk score", f"{snapshot.analysis.score} / 100"),
                 ("Risk band", f"{snapshot.analysis.risk_band} risk band"),
+                (
+                    "Combined risk score",
+                    f"{snapshot.analysis.combined_score or snapshot.analysis.score} / 100 "
+                    f"({snapshot.analysis.combined_band or snapshot.analysis.risk_band} "
+                    "risk band)",
+                ),
+                ("AI engine", _ai_engine_summary(snapshot.analysis)),
                 (
                     "Analyst verdict",
                     analyst_verdict_label(snapshot.evidence.analyst_verdict)
@@ -717,6 +737,43 @@ def render_report_pdf(snapshot: ReportExportSnapshot) -> bytes:
             )
         )
         story.append(Spacer(1, 2 * mm))
+
+    # VirusTotal consensus answers a different question from OTX pulses, so it
+    # gets its own table. Counts only; a digest with no record says so.
+    vt_entries = snapshot.analysis.intelligence.vt_hashes
+    if vt_entries:
+        story.append(Paragraph("Digest consensus (VirusTotal)", BODY))
+        story.append(
+            _grid_table(
+                ["Digest", "Provider", "Flagged", "First submitted", "Submissions", "Label"],
+                [
+                    [
+                        key,
+                        entry.provider,
+                        (
+                            "No record of this digest"
+                            if entry.found is False
+                            else f"{entry.malicious or 0} of {entry.engines_total or 0} engines"
+                        ),
+                        (entry.first_submission_at or "Not available")[:10],
+                        entry.times_submitted,
+                        entry.suggested_threat_label,
+                    ]
+                    for key, entry in vt_entries.items()
+                ],
+                [40 * mm, 24 * mm, 34 * mm, 24 * mm, 18 * mm, 30 * mm],
+            )
+        )
+        story.append(Spacer(1, 2 * mm))
+        story.append(
+            _p(
+                "A VirusTotal lookup sends only the SHA-256 digest, never the file. "
+                "A missing record, zero flagged engines or a provider failure is not a "
+                "clean bill of health.",
+                NOTE,
+            )
+        )
+
     story.append(Paragraph("Lookup status", BODY))
     story.append(
         _grid_table(
@@ -799,6 +856,12 @@ def render_report_pdf(snapshot: ReportExportSnapshot) -> bytes:
             [
                 ("Risk score", f"{snapshot.analysis.score} / 100"),
                 ("Risk band", snapshot.analysis.risk_band),
+                (
+                    "Combined risk score",
+                    f"{snapshot.analysis.combined_score or snapshot.analysis.score} / 100"
+                    f" ({snapshot.analysis.combined_band or snapshot.analysis.risk_band})",
+                ),
+                ("AI engine", _ai_engine_summary(snapshot.analysis)),
                 (
                     "Analyst verdict",
                     analyst_verdict_label(snapshot.evidence.analyst_verdict)

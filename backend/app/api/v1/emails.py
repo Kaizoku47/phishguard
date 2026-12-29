@@ -12,7 +12,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import func, select
+from sqlalchemy import exists, func, select
 
 from app.api.dependencies import SessionFactoryDep, SettingsDep
 from app.core.exceptions import NotFoundError, ParsingNotCompleteError, UnsupportedMediaTypeError
@@ -24,6 +24,7 @@ from app.models.email_evidence import (
     STATUS_PARSE_FAILED,
     STATUS_PARSED,
 )
+from app.services.analysis.progress import get_investigation_stage
 from app.services.analysis.service import run_investigation
 from app.services.evidence import EvidenceStore
 from app.services.ingestion import (
@@ -77,9 +78,16 @@ class EmailListItem(BaseModel):
     received_at: str | None = None
     status: str
     source: str = SOURCE_UPLOAD
+    # The IMAP folder a mailbox message was collected from. None for uploads.
+    mailbox_folder: str | None = None
     score: int | None = None
     risk_band: str | None = None
+    combined_score: int | None = None
+    combined_band: str | None = None
+    ai_status: str | None = None
     auth_status: str = "unverified"
+    # The human label stored on the evidence row; never an input to the score.
+    analyst_verdict: str | None = None
 
 
 class EmailListResponse(BaseModel):
@@ -159,6 +167,12 @@ class IntegrityResponse(BaseModel):
     verified: bool | None = None
 
 
+class InvestigationProgressResponse(BaseModel):
+    """Stage of an active investigation, or null when none is running."""
+
+    stage: str | None = None
+
+
 class DeleteResponse(BaseModel):
     id: UUID
     status: str
@@ -213,6 +227,9 @@ async def list_emails(
     session_factory: SessionFactoryDep,
     settings: SettingsDep,
     source: str | None = Query(default=None),
+    folder: str | None = Query(default=None, max_length=255),
+    investigated: bool | None = Query(default=None),
+    verdict: Literal["malicious", "safe", "needs_review", "none"] | None = Query(default=None),
     limit: int = Query(default=25, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ) -> EmailListResponse:
@@ -225,10 +242,35 @@ async def list_emails(
     ``mailbox`` and the report history passes ``upload``, so neither panel can
     show a message the other owns. An unknown value returns an empty page
     instead of silently listing everything.
+
+    ``folder`` narrows mailbox messages to one IMAP folder. Without it the
+    inbox shows every collected message, which is what an operator wants before
+    choosing a folder.
+
+    ``investigated`` narrows the list to messages with a stored analysis
+    (``true``) or without one (``false``). Without it the list shows both.
+
+    ``verdict`` narrows the list to one human analyst label. ``none`` lists
+    messages without a label. Without it the list shows every label.
     """
     filters = [EmailEvidence.status != STATUS_DELETED]
     if source is not None:
         filters.append(EmailEvidence.source == source)
+    if folder is not None:
+        filters.append(EmailEvidence.mailbox_folder == folder)
+    if investigated is not None:
+        analyzed = (
+            exists()
+            .where(AnalysisResult.email_evidence_id == EmailEvidence.id)
+            .correlate(EmailEvidence)
+        )
+        filters.append(analyzed if investigated else ~analyzed)
+    if verdict is not None:
+        filters.append(
+            EmailEvidence.analyst_verdict.is_(None)
+            if verdict == "none"
+            else EmailEvidence.analyst_verdict == verdict
+        )
 
     async with session_factory() as session:
         total = (
@@ -256,8 +298,19 @@ async def list_emails(
             received_at=_iso(evidence.received_at),
             status=evidence.status,
             source=evidence.source,
+            mailbox_folder=evidence.mailbox_folder,
             score=analysis.score if analysis is not None else None,
             risk_band=analysis.risk_band if analysis is not None else None,
+            combined_score=(
+                (analysis.combined_score if analysis.combined_score is not None else analysis.score)
+                if analysis is not None
+                else None
+            ),
+            combined_band=(
+                (analysis.combined_band or analysis.risk_band) if analysis is not None else None
+            ),
+            ai_status=analysis.ai_status if analysis is not None else None,
+            analyst_verdict=evidence.analyst_verdict,
             auth_status=_auth_status(
                 evidence.source,
                 parsed.headers if parsed is not None else None,
@@ -269,6 +322,17 @@ async def list_emails(
     return EmailListResponse(items=items, total=total, limit=limit, offset=offset)
 
 
+def _progress_key(request: Request) -> UUID | None:
+    """Read the optional browser progress key; an invalid value is ignored."""
+    raw = request.headers.get("x-investigation-progress")
+    if not raw:
+        return None
+    try:
+        return UUID(raw.strip())
+    except ValueError:
+        return None
+
+
 @router.post("/emails", response_model=UploadResponse, status_code=201)
 async def upload_email(
     request: Request,
@@ -277,14 +341,26 @@ async def upload_email(
 ) -> UploadResponse:
     if not _content_type_is_valid(request.headers.get("content-type")):
         raise UnsupportedMediaTypeError
-    result = await ingest_message(
-        request.stream(),
-        request.headers.get("content-type"),
-        settings,
-        _store(settings),
-        session_factory,
-        request.app.state.upload_semaphore,
-    )
+    progress_key = _progress_key(request)
+    if progress_key is None:
+        result = await ingest_message(
+            request.stream(),
+            request.headers.get("content-type"),
+            settings,
+            _store(settings),
+            session_factory,
+            request.app.state.upload_semaphore,
+        )
+    else:
+        result = await ingest_message(
+            request.stream(),
+            request.headers.get("content-type"),
+            settings,
+            _store(settings),
+            session_factory,
+            request.app.state.upload_semaphore,
+            progress_key=progress_key,
+        )
     return UploadResponse(**result)
 
 
@@ -294,6 +370,12 @@ async def email_status(
     session_factory: SessionFactoryDep,
 ) -> EmailStatusResponse:
     return EmailStatusResponse(**await get_status(email_id, session_factory))
+
+
+@router.get("/investigation-progress/{key}", response_model=InvestigationProgressResponse)
+async def investigation_progress(key: UUID) -> InvestigationProgressResponse:
+    """Read the active stage for the UI loading message. No details are exposed."""
+    return InvestigationProgressResponse(stage=get_investigation_stage(key))
 
 
 @router.get("/emails/{email_id}/metadata", response_model=ParsedMetadataResponse)
@@ -360,7 +442,7 @@ async def analyze_email(
         )
 
     try:
-        result = await run_investigation(email_id, session_factory, settings)
+        result = await run_investigation(email_id, session_factory, settings, progress_key=email_id)
     except NotFoundError as exc:
         # No parsed row: the message was stored but the parse produced nothing.
         raise ParsingNotCompleteError from exc

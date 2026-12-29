@@ -60,6 +60,29 @@ class ReputationEntrySchema(BaseModel):
     false_positive: bool | None = None
 
 
+class VtHashSchema(BaseModel):
+    """One VirusTotal digest entry.
+
+    ``found`` is false when the provider answered "no record", which is an
+    answer and not a clean bill of health. Counts are kept separate from OTX
+    pulses so the report can name the provider that said what.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str | None = None
+    found: bool | None = None
+    malicious: int | None = None
+    suspicious: int | None = None
+    harmless: int | None = None
+    undetected: int | None = None
+    engines_total: int | None = None
+    first_submission_at: str | None = None
+    times_submitted: int | None = None
+    reputation: int | None = None
+    suggested_threat_label: str | None = None
+
+
 class RegistrationSchema(BaseModel):
     """One validated RDAP registration entry.
 
@@ -114,6 +137,7 @@ class DnsSchema(BaseModel):
 class IntelligenceSchema(BaseModel):
     domains: dict[str, ReputationEntrySchema] = {}
     hashes: dict[str, ReputationEntrySchema] = {}
+    vt_hashes: dict[str, VtHashSchema] = {}
     urls: dict[str, ReputationEntrySchema] = {}
     registrations: dict[str, RegistrationSchema] = {}
     dns: dict[str, DnsSchema] = {}
@@ -121,10 +145,39 @@ class IntelligenceSchema(BaseModel):
     missing: list[MissingEvidenceSchema] = []
 
 
+class AiFindingSchema(BaseModel):
+    """One stored AI finding. Strict: an undeclared field must fail loudly."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    category: str | None = None
+    base_points: int = 0
+    points: int = 0
+    deducted_points: int = 0
+    counted: bool = False
+    shared_signals: list[str] = []
+    label: str | None = None
+    detail: str | None = None
+    covers: list[str] = []
+    reason: str | None = None
+
+
 class ReportResponse(BaseModel):
     email_id: UUID
     score: int
     risk_band: str
+    # Unified assessment. score/risk_band above stay deterministic.
+    combined_score: int
+    combined_band: str
+    combined_override: str | None = None
+    coverage: str = "deterministic_only"
+    ai_status: str = "disabled"
+    ai_reason: str | None = None
+    ai_score: int | None = None
+    ai_findings: list[AiFindingSchema] = []
+    ai_policy_version: str | None = None
+    ai_engine_version: str | None = None
     signals: list[SignalSchema]
     missing_evidence: list[MissingEvidenceSchema]
     intelligence: IntelligenceSchema
@@ -148,6 +201,19 @@ def _reputation_entries(value: Any) -> dict[str, ReputationEntrySchema]:
     for key, item in value.items():
         try:
             entries[str(key)] = ReputationEntrySchema.model_validate(item)
+        except ValidationError:
+            continue
+    return entries
+
+
+def _vt_hash_entries(value: Any) -> dict[str, VtHashSchema]:
+    """Validate the VirusTotal digest entries before they reach the response."""
+    if not isinstance(value, dict):
+        return {}
+    entries: dict[str, VtHashSchema] = {}
+    for key, item in value.items():
+        try:
+            entries[str(key)] = VtHashSchema.model_validate(item)
         except ValidationError:
             continue
     return entries
@@ -249,15 +315,32 @@ async def email_report(
         )
         for item in build_missing_evidence(signals)
     ]
+    ai_status = str(analysis.ai_status or "disabled")
+    ai_findings = [AiFindingSchema.model_validate(item) for item in (analysis.ai_findings or [])]
+    combined_score = (
+        analysis.combined_score if analysis.combined_score is not None else analysis.score
+    )
+    combined_band = analysis.combined_band or analysis.risk_band
     return ReportResponse(
         email_id=email_id,
         score=analysis.score,
         risk_band=analysis.risk_band,
+        combined_score=combined_score,
+        combined_band=combined_band,
+        combined_override=analysis.combined_override,
+        coverage="both" if ai_status == "available" else "deterministic_only",
+        ai_status=ai_status,
+        ai_reason=analysis.ai_reason,
+        ai_score=analysis.ai_score,
+        ai_findings=ai_findings,
+        ai_policy_version=analysis.ai_policy_version,
+        ai_engine_version=analysis.ai_engine_version,
         signals=signals,
         missing_evidence=missing_evidence,
         intelligence=IntelligenceSchema(
             domains=_reputation_entries(intel.get("domains")),
             hashes=_reputation_entries(intel.get("hashes")),
+            vt_hashes=_vt_hash_entries(intel.get("vt_hashes")),
             urls=_reputation_entries(intel.get("urls")),
             registrations=_registration_entries(intel.get("registrations")),
             dns=_dns_entries(intel.get("dns")),

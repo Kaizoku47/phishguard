@@ -40,6 +40,13 @@ def _settings(tmp_path: Path) -> Settings:
             "database_url": base.database_url_test,
             "postgres_db": base.postgres_test_db,
             "max_upload_bytes": 10 * 1024 * 1024,
+            "ai_scoring_enabled": False,
+            "agent_enabled": False,
+            "otx_enabled": False,
+            "vt_enabled": False,
+            "rdap_enabled": False,
+            "dns_checks_enabled": False,
+            "geo_enabled": False,
         }
     )
 

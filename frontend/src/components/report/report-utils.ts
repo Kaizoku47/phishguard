@@ -219,6 +219,7 @@ const SIGNAL_TITLES: Record<string, string> = {
   benign_list_unsubscribe: 'Carries a mailing-list unsubscribe header',
   benign_domain_whitelisted: 'Sender domain is on the provider whitelist',
   url_reputation_hit: 'Link appears in threat-intelligence pulses',
+  attachment_hash_reputation_hit: 'Attachment digest appears in threat-intelligence pulses',
   newly_registered_domain: 'Sender domain registered in the last 30 days',
   recently_registered_domain: 'Sender domain registered in the last 90 days',
 };
@@ -229,4 +230,40 @@ export function signalTitle(id: string): string {
 
 export function authenticationMissing(items: MissingEvidence[]): MissingEvidence | undefined {
   return items.find((item) => item.target === 'auth:spf_dkim_dmarc');
+}
+
+/** Combined score, falling back to the deterministic score on older reports. */
+export function combinedScore(report: { score: number; combined_score?: number }): number {
+  return report.combined_score ?? report.score;
+}
+
+export function combinedBand(report: { risk_band: string; combined_band?: string }): string {
+  return report.combined_band ?? report.risk_band;
+}
+
+/** One plain sentence for the AI engine state. Never calls it a verdict. */
+export function aiEngineSummary(report: {
+  ai_status?: string;
+  ai_score?: number | null;
+  ai_reason?: string | null;
+}): string {
+  const status = report.ai_status ?? 'disabled';
+  if (status === 'available') {
+    return `AI engine added ${report.ai_score ?? 0} point(s) from its findings.`;
+  }
+  if (status === 'unavailable') {
+    return 'AI engine was unavailable, so the combined score equals the deterministic score.';
+  }
+  if (status === 'failed') {
+    return 'AI output was rejected, so the combined score equals the deterministic score.';
+  }
+  return 'AI engine is disabled, so the combined score equals the deterministic score.';
+}
+
+export function aiStatusLabel(report: { ai_status?: string }): string {
+  const status = report.ai_status ?? 'disabled';
+  if (status === 'available') return 'Available';
+  if (status === 'unavailable') return 'Unavailable';
+  if (status === 'failed') return 'Output rejected';
+  return 'Disabled';
 }

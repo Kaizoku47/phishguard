@@ -62,7 +62,7 @@ function storedList(id: string) {
 }
 
 async function openStoredReport(): Promise<void> {
-  const row = await screen.findByRole('button', { name: /Stored message/ });
+  const row = await screen.findByRole('button', { name: 'Open report for Stored message' });
   fireEvent.click(row);
 }
 
@@ -160,14 +160,20 @@ describe('PHISHGUARD Pass 1.1.1 frontend corrections', () => {
     expect(xhr.send).toHaveBeenCalledWith(file);
   });
 
-  it('sets only the Content-Type header', () => {
+  it('sets the content type and a progress key header', () => {
     const { container } = renderApp();
     selectFile(container, makeEml());
     fireEvent.click(startButton());
 
     const xhr = MockXHR.instances[0];
-    expect(xhr.setRequestHeader).toHaveBeenCalledTimes(1);
+    expect(xhr.setRequestHeader).toHaveBeenCalledTimes(2);
     expect(xhr.setRequestHeader).toHaveBeenCalledWith('Content-Type', 'message/rfc822');
+    const progressCall = xhr.setRequestHeader.mock.calls.find(
+      (call) => call[0] === 'X-Investigation-Progress',
+    );
+    expect(progressCall?.[1]).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+    );
   });
 
   it('reports real upload progress', () => {
@@ -209,7 +215,37 @@ describe('PHISHGUARD Pass 1.1.1 frontend corrections', () => {
       xhr.onerror?.();
     });
 
-    expect(screen.getByText(/Network error/)).toBeTruthy();
+    expect(screen.getByText(/Cannot reach the local service/)).toBeTruthy();
+  });
+
+  it('shows upload and investigation stages in the report card', async () => {
+    let stage = 'preflight';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/v1/investigation-progress/')) {
+          return { ok: true, status: 200, json: async () => ({ stage }) } as Response;
+        }
+        if (url.includes('/api/v1/emails?')) {
+          return { ok: true, status: 200, json: async () => ({ items: [], total: 0, limit: 25, offset: 0 }) } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({}) } as Response;
+      }),
+    );
+    const { container } = renderApp();
+    selectFile(container, makeEml());
+    fireEvent.click(startButton());
+    expect(screen.getByText('Uploading the message…')).toBeTruthy();
+
+    const xhr = MockXHR.instances[0];
+    act(() => {
+      xhr.upload.onload?.();
+    });
+    expect(await screen.findByText('Checking connected services…')).toBeTruthy();
+
+    stage = 'intelligence_geo';
+    expect(await screen.findByText('Locating the mail server…', {}, { timeout: 1500 })).toBeTruthy();
   });
 
   it('requests the report automatically after a successful upload', () => {
@@ -241,12 +277,26 @@ describe('PHISHGUARD Pass 1.1.1 frontend corrections', () => {
   it('refreshes the report history after a successful upload', async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
+      if (url.includes('/api/v1/mailbox/status')) {
+        return { ok: true, status: 200, json: async () => ({
+          enabled: true, connected: true, host: 'imap.example.com', port: 993,
+          user: 'analyst@example.com', folder: 'INBOX', authserv_ids: 'mx.google.com',
+          poll_seconds: 60,
+        }) } as Response;
+      }
       if (url.includes('/api/v1/emails?')) {
         return {
           ok: true,
           status: 200,
           json: async () => ({ items: [], total: 0, limit: 10, offset: 0 }),
         } as Response;
+      }
+      if (url.includes('/api/v1/mailbox/status')) {
+        return { ok: true, status: 200, json: async () => ({
+          enabled: true, connected: true, host: 'imap.example.com', port: 993,
+          user: 'analyst@example.com', folder: 'INBOX', authserv_ids: 'mx.google.com',
+          poll_seconds: 60,
+        }) } as Response;
       }
       if (url.endsWith('/report')) {
         // A complete payload: the report card reads `signals.filter`, so an empty
@@ -309,11 +359,32 @@ describe('PHISHGUARD Pass 1.1.1 frontend corrections', () => {
   it('loads a stored report from the inbox without a bearer token', async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
+      if (url.includes('/api/v1/mailbox/status')) {
+        return { ok: true, status: 200, json: async () => ({
+          enabled: true, connected: true, host: 'imap.example.com', port: 993,
+          user: 'analyst@example.com', folder: 'INBOX', authserv_ids: 'mx.google.com',
+          poll_seconds: 60,
+        }) } as Response;
+      }
       if (url.includes('/api/v1/emails?')) {
         return { ok: true, status: 200, json: async () => storedList(UUID) } as Response;
       }
+      if (url.includes('/api/v1/mailbox/status')) {
+        return { ok: true, status: 200, json: async () => ({
+          enabled: true, connected: true, host: 'imap.example.com', port: 993,
+          user: 'analyst@example.com', folder: 'INBOX', authserv_ids: 'mx.google.com',
+          poll_seconds: 60,
+        }) } as Response;
+      }
       if (url.endsWith('/analyze')) {
         return { ok: true, status: 202, json: async () => ({ id: UUID }) } as Response;
+      }
+      if (url.includes('/api/v1/mailbox/status')) {
+        return { ok: true, status: 200, json: async () => ({
+          enabled: true, connected: true, host: 'imap.example.com', port: 993,
+          user: 'analyst@example.com', folder: 'INBOX', authserv_ids: 'mx.google.com',
+          poll_seconds: 60,
+        }) } as Response;
       }
       if (url.endsWith('/report')) {
         return { ok: true, status: 200, json: async () => ({
@@ -384,7 +455,7 @@ describe('PHISHGUARD Pass 1.1.1 frontend corrections', () => {
     fireEvent.click(screen.getByRole('button', { name: /Reset/i }));
 
     expect(xhr.abort).toHaveBeenCalled();
-    expect(screen.queryByText(/Request failed|Network error|Internal server error/i)).toBeNull();
+    expect(screen.queryByText(/Request failed|Cannot reach the local service|Something went wrong/i)).toBeNull();
   });
 
   it('does not update React state after unmount', () => {
@@ -428,7 +499,7 @@ describe('PHISHGUARD Pass 1.1.1 frontend corrections', () => {
     act(() => xhr.onload?.());
 
     expect(screen.queryByText(/SECRET_DB_PATH|\/var\/lib\/phishguard/)).toBeNull();
-    expect(screen.getByText(/Internal server error/i)).toBeTruthy();
+    expect(screen.getByText(/Something went wrong on the server/i)).toBeTruthy();
   });
 
   it('report retrieval failure does not falsely show completion', async () => {
@@ -466,6 +537,13 @@ describe('PHISHGUARD Pass 1.1.1 frontend corrections', () => {
     const UUID = '5f5f3b1a-9f2c-4b7e-8c10-2a6d4e0b71c3';
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
+      if (url.includes('/api/v1/mailbox/status')) {
+        return { ok: true, status: 200, json: async () => ({
+          enabled: true, connected: true, host: 'imap.example.com', port: 993,
+          user: 'analyst@example.com', folder: 'INBOX', authserv_ids: 'mx.google.com',
+          poll_seconds: 60,
+        }) } as Response;
+      }
       if (url.endsWith('/report')) {
         return {
           ok: true,
@@ -694,7 +772,12 @@ describe('PHISHGUARD Pass 1.1.1 frontend corrections', () => {
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       let json: unknown;
-      if (url.includes('/api/v1/emails?')) json = storedList(UUID);
+      if (url.includes('/api/v1/mailbox/status')) json = {
+        enabled: true, connected: true, host: 'imap.example.com', port: 993,
+        user: 'analyst@example.com', folder: 'INBOX', authserv_ids: 'mx.google.com',
+        poll_seconds: 60,
+      };
+      else if (url.includes('/api/v1/emails?')) json = storedList(UUID);
       else if (url.endsWith('/report')) json = body;
       else if (url.endsWith('/attachments')) json = { items: [] };
       else json = { subject: 'Project meeting', from_address: 'analyst@example.test', links: [] };
@@ -715,6 +798,228 @@ describe('PHISHGUARD Pass 1.1.1 frontend corrections', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /Back to workspace/ }));
     expect(screen.getByRole('button', { name: /Overview/ })).toBeTruthy();
+  });
+
+  it('keeps asking for mail after a folder switch instead of showing an empty list', async () => {
+    // The poller collects in the background, so the first fetch after a switch
+    // can be empty. The inbox keeps asking for a while, so the operator never
+    // has to reload the browser to see the mail arrive.
+    const listCalls: string[] = [];
+    let folder = 'INBOX';
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      let json: unknown;
+      if (url.includes('/api/v1/mailbox/status')) json = {
+        enabled: true, connected: true, host: 'imap.example.com', port: 993,
+        user: 'analyst@example.com', folder, authserv_ids: 'mx.google.com',
+        poll_seconds: 60,
+      };
+      else if (url.includes('/api/v1/mailbox/folders')) {
+        json = { folders: ['INBOX', 'Archive'], current: folder, error: null };
+      } else if (url.endsWith('/api/v1/mailbox/folder')) {
+        folder = (JSON.parse(String(init?.body ?? '{}')) as { folder: string }).folder;
+        json = {
+          enabled: true, connected: true, host: 'imap.example.com', port: 993,
+          user: 'analyst@example.com', folder, authserv_ids: 'mx.google.com',
+          poll_seconds: 60,
+        };
+      } else if (url.includes('/api/v1/emails?')) {
+        listCalls.push(url);
+        json = storedList(UUID);
+      } else json = { items: [] };
+      return { ok: true, status: 200, json: async () => json } as Response;
+    }));
+    window.location.hash = '#/mailbox';
+    renderApp();
+
+    const picker = await screen.findByLabelText(/Folder to list/i);
+    listCalls.length = 0;
+
+    fireEvent.change(picker, { target: { value: 'Archive' } });
+
+    await waitFor(() =>
+      expect(listCalls.some((url) => url.includes('folder=Archive'))).toBe(true),
+    );
+    // It keeps asking, so the list settles as the mail arrives.
+    await waitFor(
+      () => {
+        expect(listCalls.filter((url) => url.includes('folder=Archive')).length).toBeGreaterThan(1);
+      },
+      { timeout: 4000 },
+    );
+  });
+
+  it('keeps the chosen folder when a folder list refresh reports the old one', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      let json: unknown;
+      if (url.includes('/api/v1/mailbox/status')) json = {
+        enabled: true, connected: true, host: 'imap.example.com', port: 993,
+        user: 'analyst@example.com', folder: 'Archive', authserv_ids: 'mx.google.com',
+        poll_seconds: 60,
+      };
+      else if (url.includes('/api/v1/mailbox/folders')) {
+        // A stale poll answer: it still names INBOX as the current folder.
+        json = { folders: ['INBOX', 'Archive'], current: 'INBOX', error: null };
+      } else if (url.endsWith('/api/v1/mailbox/folder')) {
+        json = {
+          enabled: true, connected: true, host: 'imap.example.com', port: 993,
+          user: 'analyst@example.com', folder: (JSON.parse(String(init?.body ?? '{}')) as { folder: string }).folder,
+          authserv_ids: 'mx.google.com', poll_seconds: 60,
+        };
+      } else if (url.includes('/api/v1/emails?')) json = storedList(UUID);
+      else json = { items: [] };
+      return { ok: true, status: 200, json: async () => json } as Response;
+    }));
+    window.location.hash = '#/mailbox';
+    renderApp();
+
+    const picker = await screen.findByLabelText(/Folder to list/i);
+    fireEvent.change(picker, { target: { value: 'Archive' } });
+    await waitFor(() => expect((picker as HTMLSelectElement).value).toBe('Archive'));
+    // A later refresh of the folder list must not snap the picker back.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect((picker as HTMLSelectElement).value).toBe('Archive');
+  });
+
+  it('keeps the inbox card on the page and names why collection failed', async () => {
+    // A stored mailbox whose collection is failing used to be unmounted
+    // entirely, so the operator saw no panel and no reason.
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      let json: unknown;
+      if (url.includes('/api/v1/mailbox/status')) json = {
+        enabled: true, connected: false,
+        host: 'imap.example.com', port: 993, user: 'analyst@example.com',
+        folder: 'INBOX', authserv_ids: '', poll_seconds: 60,
+        failure_reason: 'credentials_malformed',
+        failure_detail: 'The stored mailbox credential is damaged or incomplete. Reconnect the mailbox to replace it.',
+      };
+      else if (url.includes('/api/v1/emails?')) json = { items: [], total: 0, limit: 10, offset: 0 };
+      else json = {};
+      return { ok: true, status: 200, json: async () => json } as Response;
+    }));
+    window.location.hash = '#/mailbox';
+    renderApp();
+
+    expect(await screen.findByRole('heading', { name: 'Mailbox inbox' })).toBeTruthy();
+    expect(screen.getByText(/Mail collection is not working/i)).toBeTruthy();
+    // Both surfaces name the cause: the connection card and the inbox panel.
+    expect(screen.getAllByText(/damaged or incomplete/i).length).toBeGreaterThanOrEqual(1);
+    // Internal reason codes stay in the logs, not on the page.
+    expect(screen.queryByText(/credentials_malformed/)).toBeNull();
+    // The recovery path is always reachable from the same page.
+    expect(screen.getByRole('button', { name: /Connect mailbox/i })).toBeTruthy();
+  });
+
+  it('reloads the inbox list after an investigation finishes so the row shows its score', async () => {
+    let listCalls = 0;
+    let investigated = false;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      let json: unknown;
+      if (url.includes('/api/v1/mailbox/status')) json = {
+        enabled: true, connected: true, host: 'imap.example.com', port: 993,
+        user: 'analyst@example.com', folder: 'INBOX', authserv_ids: 'mx.google.com',
+        poll_seconds: 60,
+      };
+      else if (url.includes('/api/v1/emails?')) {
+        listCalls += 1;
+        const item = storedList(UUID).items[0];
+        json = investigated
+          ? storedList(UUID)
+          : { ...storedList(UUID), items: [{ ...item, score: null, risk_band: null }] };
+      } else if (url.endsWith('/analyze')) {
+        investigated = true;
+        json = { id: UUID };
+      }
+      else if (url.endsWith('/report')) json = {
+        email_id: UUID, score: 10, risk_band: 'low', signals: [],
+        missing_evidence: [], intelligence: { domains: {}, hashes: {}, missing: [] },
+        narrative: null, narrative_status: 'disabled', narrative_reason: null,
+        engine_version: '1.0.0', created_at: '2026-11-16T10:25:00Z',
+      };
+      else json = { items: [] };
+      return { ok: true, status: 200, json: async () => json } as Response;
+    }));
+    window.location.hash = '#/mailbox';
+    renderApp();
+
+    const button = await screen.findByRole('button', { name: /Investigate Stored message/ });
+    expect(screen.getByText('Not investigated', { selector: '.mailbox-inbox__pending' })).toBeTruthy();
+    const before = listCalls;
+
+    fireEvent.click(button);
+
+    await waitFor(() => expect(listCalls).toBeGreaterThan(before));
+    await waitFor(() => {
+      const score = document.querySelector('.mailbox-inbox__score');
+      expect(score?.textContent).toBe('10/100');
+    });
+  });
+
+  it('does not carry an in-flight upload into the connect email page', async () => {
+    // Upload progress used to feed the shared report card and the inbox gate,
+    // so leaving the upload page mid-investigation showed the upload on the
+    // mailbox page and disabled its inbox rows.
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        let json: unknown;
+        if (url.includes('/api/v1/mailbox/status')) json = {
+          enabled: true, connected: true, host: 'imap.example.com', port: 993,
+          user: 'analyst@example.com', folder: 'INBOX', authserv_ids: 'mx.google.com',
+          poll_seconds: 60,
+        };
+        else if (url.includes('/api/v1/mailbox/folders')) json = {
+          folders: ['INBOX'], current: 'INBOX', error: null,
+        };
+        else if (url.includes('/api/v1/emails?')) json = storedList(UUID);
+        else if (url.includes('/api/v1/investigation-progress/')) json = { stage: null };
+        else json = { items: [], links: [] };
+        return { ok: true, status: 200, json: async () => json } as Response;
+      }),
+    );
+    const { container } = renderApp();
+    selectFile(container, makeEml());
+    fireEvent.click(startButton());
+    expect(screen.getByText('Uploading the message…')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: /Connect email/i }));
+
+    // The mailbox page owns its report area: no upload skeleton or stage text.
+    await waitFor(() => expect(screen.getByText('No investigation yet')).toBeTruthy());
+    expect(screen.getByText('Opened from the mailbox inbox')).toBeTruthy();
+    expect(screen.queryByText('Uploading the message…')).toBeNull();
+    expect(screen.queryByText('Investigating')).toBeNull();
+
+    // The mailbox rows stay usable while the upload runs in the background.
+    const row = await screen.findByRole('button', { name: /Open report for Stored message/ });
+    expect((row as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('does not present an unconfigured mailbox as a failure', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      let json: unknown;
+      if (url.includes('/api/v1/mailbox/status')) json = {
+        enabled: false, connected: false, host: null, port: null, user: null,
+        folder: null, authserv_ids: null, poll_seconds: 60,
+        failure_reason: 'not_configured',
+        failure_detail: 'No mailbox is configured. Connect one to start collecting mail for investigation.',
+      };
+      else if (url.includes('/api/v1/emails?')) json = { items: [], total: 0, limit: 10, offset: 0 };
+      else json = {};
+      return { ok: true, status: 200, json: async () => json } as Response;
+    }));
+    window.location.hash = '#/mailbox';
+    renderApp();
+
+    expect(await screen.findByRole('heading', { name: 'Mailbox inbox' })).toBeTruthy();
+    // Not an error, just an empty state with the next step.
+    expect(screen.getByText(/No mailbox connected/i)).toBeTruthy();
+    expect(screen.queryByText(/Mail collection is not working/i)).toBeNull();
   });
 
 });

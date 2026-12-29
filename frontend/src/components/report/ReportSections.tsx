@@ -1,10 +1,15 @@
 import type { ReactNode } from 'react';
 import { useState } from 'react';
 import type { InvestigationBundle, Signal } from '../../api/types';
+import ErrorMessage from '../ErrorMessage';
 import { formatBytes, formatTimestamp } from '../../utils/format';
 import {
+  aiEngineSummary,
+  aiStatusLabel,
   analystVerdictLabel,
   authenticationMissing,
+  combinedBand,
+  combinedScore,
   byDomain,
   defang,
   display,
@@ -21,6 +26,9 @@ import {
   WEAK_EVIDENCE,
   type IntelEntry,
 } from './report-utils';
+
+// Named once so the two report places that show VirusTotal agree on the label.
+const VT_LABEL = 'VirusTotal';
 
 function SectionShell({
   id,
@@ -218,10 +226,11 @@ export function SenderDomainSection({ bundle }: { bundle: InvestigationBundle })
           <EmptyLine>{`No reputation result was returned for ${domain}. This is not a verdict.`}</EmptyLine>
         )}
         {auth && (
-          <div className="feedback feedback--error" role="status">
-            <strong>Authentication could not be checked</strong>
-            <p>{auth.reason}</p>
-          </div>
+          <ErrorMessage
+            tone="warning"
+            title="Authentication could not be checked"
+            message={auth.reason ?? 'The message does not carry checkable authentication results.'}
+          />
         )}
       </div>
 
@@ -462,7 +471,12 @@ export function AttachmentAnalysisSection({ bundle }: { bundle: InvestigationBun
   const intelligence = report.intelligence;
   const items = Array.isArray(attachments.items) ? attachments.items : [];
   const related = report.signals.filter((signal) =>
-    ['attachment_type_mismatch', 'archive_attachment'].includes(signal.id),
+    [
+      'attachment_type_mismatch',
+      'archive_attachment',
+      'attachment_risky_extension',
+      'attachment_hash_reputation_hit',
+    ].includes(signal.id),
   );
 
   return (
@@ -483,6 +497,24 @@ export function AttachmentAnalysisSection({ bundle }: { bundle: InvestigationBun
             <tbody>
               {items.map((item) => {
                 const entry = item.sha256 ? intelligence.hashes[item.sha256] : undefined;
+                const consensus = item.sha256
+                  ? intelligence.vt_hashes?.[item.sha256]
+                  : undefined;
+                // Two providers answer different questions. OTX reports pulses;
+                // VirusTotal reports how many engines flagged the digest. Neither
+                // is a verdict, so both lines stay descriptive.
+                const engineLine = consensus
+                  ? consensus.found === false
+                    ? `${VT_LABEL} no record of this digest — not a clean verdict`
+                    : consensus.engines_total
+                      ? `${VT_LABEL} ${consensus.malicious ?? 0} of ${consensus.engines_total} engines flagged it`
+                      : `${VT_LABEL} counts unavailable`
+                  : null;
+                const pulseLine = !entry
+                  ? null
+                  : intelState(entry) === 'no-data'
+                    ? null
+                    : `${display(entry.provider)} · reputation ${entry.reputation ?? NA} · pulses ${entry.pulse_count ?? NA}`;
                 return (
                   <tr key={item.part_index}>
                     <td>{item.part_index}</td>
@@ -494,11 +526,17 @@ export function AttachmentAnalysisSection({ bundle }: { bundle: InvestigationBun
                     <td>{item.sha256 ? <code>{item.sha256}</code> : 'Digest unavailable — decoding failed'}</td>
                     <td>{item.decode_ok ? 'Yes' : 'No'}</td>
                     <td>
-                      {!entry
-                        ? `${NO_RESULT} — not a malware verdict`
-                        : intelState(entry) === 'no-data'
-                          ? <NoCommunityData />
-                          : `${display(entry.provider)} · reputation ${entry.reputation ?? NA} · pulses ${entry.pulse_count ?? NA}`}
+                      {!entry && !engineLine ? (
+                        `${NO_RESULT} — not a malware verdict`
+                      ) : (
+                        <>
+                          {entry &&
+                            (intelState(entry) === 'no-data' ? <NoCommunityData /> : pulseLine)}
+                          {engineLine && (
+                            <div className="attachment-intel-second">{engineLine}</div>
+                          )}
+                        </>
+                      )}
                     </td>
                   </tr>
                 );
@@ -557,9 +595,14 @@ export function ThreatIntelligenceSection({ bundle }: { bundle: InvestigationBun
         <EmptyLine>No results were returned. This does not mean the indicator is benign.</EmptyLine>
       ) : (
         <div className="table-scroll">
-          <table className="data-table">
+          <table className="data-table data-table--intel">
             <thead>
-              <tr><th scope="col">Indicator</th><th scope="col">Provider</th><th scope="col">Reputation</th><th scope="col">Pulse count</th></tr>
+              <tr>
+                <th scope="col" className="col-indicator">Indicator</th>
+                <th scope="col" className="col-provider">Provider</th>
+                <th scope="col" className="col-reputation">Reputation</th>
+                <th scope="col" className="col-pulse">Pulse count</th>
+              </tr>
             </thead>
             <tbody>
               {values.map(([indicator, entry]) => (
@@ -583,16 +626,56 @@ export function ThreatIntelligenceSection({ bundle }: { bundle: InvestigationBun
     </div>
   );
 
+  const consensus = Object.entries(intelligence.vt_hashes ?? {});
+
   return (
     <SectionShell
       id="report-section-intelligence"
       title="Threat Intelligence"
-      description="Stored LevelBlue OTX observations. No frontend provider calls are made."
-      note="Reputation and pulse values are shown exactly as returned. Zero pulses or null values are not proof of benign status. Provider failures are never converted into malicious findings."
+      description="Stored provider observations: LevelBlue OTX pulses and VirusTotal digest consensus. No frontend provider calls are made."
+      note="Reputation and pulse values are shown exactly as returned. Zero pulses or null values are not proof of benign status. A VirusTotal lookup sends only the SHA-256 digest, never the file. A missing record, zero flagged engines or a provider failure is never a clean bill of health."
     >
       {table('Domain indicators', entries(intelligence.domains))}
       {table('URL indicators', entries(intelligence.urls ?? {}))}
       {table('Hash indicators', entries(intelligence.hashes))}
+
+      {consensus.length > 0 && (
+        <div className="report-subblock">
+          <h4 className="surface-title">Digest consensus ({VT_LABEL})</h4>
+          <div className="table-scroll">
+            <table className="data-table data-table--consensus">
+              <thead>
+                <tr>
+                  <th scope="col" className="col-digest">Digest</th>
+                  <th scope="col" className="col-provider">Provider</th>
+                  <th scope="col" className="col-flagged">Flagged</th>
+                  <th scope="col" className="col-submitted">First submitted</th>
+                  <th scope="col" className="col-submissions">Submissions</th>
+                  <th scope="col" className="col-label">Suggested label</th>
+                </tr>
+              </thead>
+              <tbody>
+                {consensus.map(([digest, entry]) => (
+                  <tr key={digest}>
+                    <td><code>{digest}</code></td>
+                    <td>{display(entry.provider)}</td>
+                    {entry.found === false ? (
+                      <td colSpan={4}>No record of this digest — not a clean verdict</td>
+                    ) : (
+                      <>
+                        <td>{value(entry.malicious)} of {entry.engines_total ?? NA} engines</td>
+                        <td>{entry.first_submission_at ? entry.first_submission_at.slice(0, 10) : NA}</td>
+                        <td>{value(entry.times_submitted)}</td>
+                        <td>{display(entry.suggested_threat_label)}</td>
+                      </>
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
 
       <div className="report-subblock">
         <h4 className="surface-title">Lookup status</h4>
@@ -765,8 +848,12 @@ export function FinalAssessmentSection({ bundle }: { bundle: InvestigationBundle
       note={note}
     >
       <dl className="report-field-grid">
-        <Field label="Overall risk score" value={`${report.score} / 100`} />
-        <Field label="Risk band" value={`${report.risk_band} risk band`} />
+        <Field label="Combined risk score" value={`${combinedScore(report)} / 100`} />
+        <Field label="Combined risk band" value={`${combinedBand(report)} risk band`} />
+        <Field label="Deterministic risk score" value={`${report.score} / 100`} />
+        <Field label="Deterministic risk band" value={`${report.risk_band} risk band`} />
+        <Field label="AI engine" value={aiStatusLabel(report)} />
+        <Field label="AI finding points" value={String(report.ai_score ?? 0)} />
         <Field
           label="Analyst verdict"
           value={
@@ -788,6 +875,33 @@ export function FinalAssessmentSection({ bundle }: { bundle: InvestigationBundle
         ) : (
           <ul className="report-signal-list">
             {keyFindings.map((signal, index) => <li key={`${signal.id}-${index}`}>{`${signalTitle(signal.id)} · ${signal.severity} · ${signal.contribution} points`}</li>)}
+          </ul>
+        )}
+      </div>
+
+      <div className="report-subblock">
+        <h4 className="surface-title">AI detection findings</h4>
+        <p className="panel-note">{aiEngineSummary(report)}</p>
+        {(report.ai_findings ?? []).length === 0 ? (
+          <EmptyLine>
+            {report.ai_status === 'available'
+              ? 'The AI engine selected no findings for this message.'
+              : 'No AI findings were produced for this message.'}
+          </EmptyLine>
+        ) : (
+          <ul className="report-signal-list">
+            {(report.ai_findings ?? []).map((finding) => (
+              <li key={finding.id}>
+                {`${finding.label ?? finding.id} · `}
+                {finding.counted
+                  ? `${finding.points} points`
+                  : '0 points'}
+                {(finding.shared_signals ?? []).length > 0
+                  ? ` (reduced from ${finding.base_points ?? finding.points} for shared evidence)`
+                  : ''}
+                {finding.reason ? ` · ${finding.reason}` : ''}
+              </li>
+            ))}
           </ul>
         )}
       </div>

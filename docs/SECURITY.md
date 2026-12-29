@@ -152,6 +152,7 @@ Guard requirements:
    for each refusal case above.
 
 The complete host list today is `otx.alienvault.com` (OTX indicators),
+`www.virustotal.com` (attachment digest reputation and nothing else),
 `data.iana.org` (RDAP bootstrap), the registry hosts that bootstrap file lists
 (RDAP registration and its WHOIS-equivalent fields), `cloudflare-dns.com` (the
 sender MX question only, in `intel.lookup_dns`) and `openipdata.org` (country and
@@ -163,6 +164,18 @@ private/reserved ranges. No message content, recipient or client address is sent
 `PHISHGUARD_GEO_ENABLED=false` remove the last three without touching the OTX
 key. A reverse (PTR) lookup runs through the system resolver on that same
 validated address.
+
+**VirusTotal is digest-only.** The request path carries the SHA-256 digest that
+parsing already computed and the body is empty: no attachment byte, filename or
+message content is ever sent, and `files/upload` is not reachable from the code
+(`test_intel.py` pins both). The provider is off unless
+`PHISHGUARD_VT_ENABLED=true`, so the decision to tell a third party that this
+operator holds an exact file stays explicit. A digest lookup still reveals that
+fact, which is why the switch is separate from the OTX key. Lookups are paced to
+the public tier's four requests per minute (`PHISHGUARD_VT_MIN_INTERVAL_SECONDS`,
+default 15) and capped at two digests per message so one message cannot drain the
+quota. A 404 means the provider holds no record; it is stored as `found: false`
+and never rendered as a clean verdict.
 
 ## 6. Secret management
 
@@ -203,6 +216,60 @@ revoke the OAuth grant, then set `PHISHGUARD_MAILBOX_ENABLED=false` and restart.
 No token refresh is implemented, so an expired OAuth token simply stops polling
 with `authentication_failed` until a new one is supplied.
 
+### 6.2 Settings page provider keys
+
+OTX and VirusTotal keys can be saved from the Settings page (2026-12-21). A key
+is checked with its provider before it is stored, so a rejected key is never
+written. Stored values live in a `0600` JSON file next to the mailbox credential
+(`$XDG_CONFIG_HOME/phishguard/settings.json`), outside the repository. The API
+returns only a masked hint of a connected key, never the key text. Removing a
+key stores an explicit clear, so it also overrides a key that came from the
+environment. The Settings page has no on/off switches; check flags stay in the
+environment (`PHISHGUARD_*_ENABLED`).
+
+The AI provider setup (2026-12-21) uses the same file and the same masking. Its
+fields are provider name, base URL, chat completions type (`auto`, `openai`,
+`claude`), context tokens (optional, taken from the provider model list when
+blank), an optional API key and the default model. The model picker appears
+only after the backend fetches the provider model list with the supplied URL,
+type and key, and the save path also sends one one-token completion before it
+writes the configuration. The key field stays hidden until the operator ticks
+"Needs API keys". The base URL must use HTTPS; plain HTTP is accepted only for
+loopback (`localhost`, `127.0.0.1`, `::1`) local model servers. Credentials,
+queries and fragments in the URL are refused, redirects are never followed, and
+for a custom endpoint link-local, multicast and unspecified addresses are
+blocked. The default NVIDIA host keeps the stricter public-address-only rule.
+The provider key is only sent to the configured base URL in the request header
+(`Authorization: Bearer` for OpenAI style, `x-api-key` for Claude style).
+
+Multiple AI providers can be saved (2026-12-22) in the same `0600` file under
+`ai_providers`, in operator order, up to 10. The first provider is active; the
+rest are fallbacks. Each provider gets at most 3 tries on its own default
+model, then the next provider is tried. The provider list is returned with keys
+masked only. Reordering and removal write the same file and never return key
+text. An older single-provider `ai` entry is read as one provider on startup.
+
+### 6.3 Free-tier limits and the pre-start guard
+
+The free tiers are small and can stop a check before a report is complete:
+
+- NVIDIA NIM has a request quota. A 429 means the quota or rate limit is spent.
+- VirusTotal public API allows 4 requests per minute. PHISHGUARD sends at most
+two digest lookups per message and paces them 15 seconds apart.
+- OTX has its own rate limit. PHISHGUARD also caps OTX lookups per message.
+- RDAP, the DNS-over-HTTPS resolver and the location service are keyless public
+  services and can fail or rate-limit too.
+
+Because a partial report is misleading, an investigation does not start unless
+all enabled services answer. Before any analysis work, the guard in
+`backend/app/services/analysis/preflight.py` sends one small probe to each
+enabled service: AI, OTX, VirusTotal, RDAP, DNS and location. A missing key, a
+rejected key, a rate limit, a timeout or an outage blocks the investigation and
+returns one plain sentence that names the service and says to try again later.
+No analysis row is written, so the report never shows a half-finished result.
+Only enabled checks are probed; environment flags remain the only way to turn a
+check off.
+
 ## 7. Logging and error handling
 
 Log **identifiers and outcomes**, not evidence.
@@ -242,7 +309,8 @@ The agent is treated as a potentially manipulable component with no trust.
   the network or the filesystem, a successful injection still cannot cause an
   effect outside the investigation.
 - **No authority over the verdict.** The agent cannot change the score. It
-  explains and expands, and a human decides.
+  explains and expands, and a human decides. (The separate AI scoring engine,
+  §8.1, can move a combined score only when its own switch is on.)
 - **The human verdict stays separate.** The analyst verdict (`malicious`,
   `safe`, `needs_review`) is stored on `email_evidence`, never read by the
   deterministic engine and never passed to the agent. Setting or clearing it
@@ -253,6 +321,28 @@ The agent is treated as a potentially manipulable component with no trust.
   audit storage is a later milestone.
 - **Output handling.** Agent narrative is rendered as plain text, never as HTML
   or Markdown with executable content.
+
+### 8.1 AI scoring engine
+
+`PHISHGUARD_AI_SCORING_ENABLED` defaults to **true**. The scoring engine is
+compulsory: if either the deterministic engine or the AI engine fails, the
+investigation fails and no partial result is stored. A missing provider key, a
+provider error or invalid model output therefore returns a 503 from the analyze
+endpoint, and the report stays unavailable (409) until a retry succeeds. The
+switch remains only as an explicit opt-out for local development and tests;
+with it false no model call is made and coverage is `deterministic_only`. When
+enabled, the engine selects ids from the fixed table in
+`backend/app/services/analysis/ai_score.py` (policy 2.1.0, 64 findings in 8
+categories). Each finding has fixed positive points on the 0-100 scale and the
+total is capped at 25, so AI evidence can raise a combined score but never
+lower it. Unknown ids are refused, duplicates count once, and each finding
+names the deterministic signals it overlaps; each shared evaluated signal
+halves that finding's remaining points (minimum 1) so shared evidence lowers
+the AI points without zeroing the finding. Model output is untrusted and must
+pass a strict schema before any id is scored. The engine never reads
+`analyst_verdict` and never produces a "safe" result. The switch uses
+`agent_api_key` and is separate from `PHISHGUARD_AGENT_ENABLED`. Decision and
+table: `docs/ARCHITECTURE.md` §29 and §31.
 
 ## 9. Attachment handling
 
@@ -398,3 +488,94 @@ PHISHGUARD does not:
 - guarantee correct verdicts. It presents evidence and an explained score for a
   human decision;
 - provide a hardened multi-tenant service in the first release.
+
+## 16. Website scanner boundary (2026-12-26)
+
+The website scanner accepts http and https URLs only and stores no credentials
+or fragment. Its page fetch is the primary exception to the no-fetch rule and
+is on by default (`PHISHGUARD_WEBSITE_FETCH_ENABLED=true`; set false to turn it
+off); the guarded image fetch below is the only other exception. When enabled it allows public addresses only, validates every redirect hop, pins the validated
+address, verifies TLS, sends no cookie or auth header, uses GET only, limits
+redirects to three, enforces one deadline and a 1 MiB body cap, accepts HTML
+only, and never executes script. Only bounded page facts are stored; raw bytes
+are never returned or persisted. The TLS certificate issuer, age in days and
+host-name match are read after normal certificate and host-name verification
+passes; a mismatch is not allowed to complete the fetch. A failed fetch is a
+recorded gap, not a scan failure.
+
+Static analysis of HTML, CSS and JavaScript is text-only (2026-12-28). Inline
+script and style text is capped before inspection; no JavaScript is executed,
+evaluated or imported, no browser engine is used, no SVG active content runs,
+no extracted URL is fetched and no image is downloaded. Base64 candidates are
+decoded only to look for plain URLs in bounded printable text; neither raw
+inline source nor decoded text is stored. CSS hiding is correlated with HTML
+context, accessibility hiding is excluded from deceptive-content scoring, and
+unavailable or malformed content contributes no points.
+
+External script and stylesheet inspection (2026-12-28) adds bounded GETs of
+the script and stylesheet files a fetched page references, under
+`PHISHGUARD_WEBSITE_RESOURCE_ENABLED` (default true; set false to stop resource
+fetches). This is the third and last exception to the no-fetch rule, alongside
+the page and image fetches. Each request reuses the pinned-address rules of the
+page fetch: public addresses on every hop, TLS verification, no cookies or
+auth, GET only, at most three redirects, 512 KiB per file, 10 files and 30 s
+total by default. Only responses declared as JavaScript, CSS or plain text are
+accepted; the body is read as text only, capped, inspected with the same
+bounded static analysers as inline code and never executed or stored. Resource
+failures are recorded as counts, not scan failures.
+
+A bounded rendered-content gap warning (2026-12-28) is recorded when an empty
+or near-empty HTML response contains a known application shell or several
+scripts. It warns that browser-built content may be missing from static
+analysis. It never adds score or changes the no-execution boundary.
+
+Script form destination and submit URL clues (2026-12-29) are read from inline
+and external script text only, with fixed bounded patterns (form `action` or
+`formaction` assignments, `fetch`, `sendBeacon`, `axios` and POST-style
+`open` calls). Up to 10 deduplicated normalized http(s) URLs are kept for each
+kind and stored in `page_evidence` JSONB. They are untested text clues, never
+requests: the scanner does not click, fill or submit a form, does not send a
+test password, and does not follow a script URL. A run-time destination can
+still differ, so a declared or scripted destination is not proof of where data
+goes. The report labels these values as not tested and adds no score from them.
+
+Visual intelligence (2026-12-28) adds guarded image GETs under
+`PHISHGUARD_WEBSITE_IMAGE_ENABLED` (default true; set false to stop image
+downloads and OCR). Each image request and redirect hop revalidates public
+addresses and pins one resolved address, verifies TLS, uses GET only with no
+cookie/auth header, caps redirects at three, 6 s per image, 2 MiB per image
+body, default four images and 30 s total; `.svg` is never fetched or rendered.
+Pillow verifies actual bytes (not the declared type or extension), accepts
+only still PNG/JPEG/WebP/GIF, rejects animated/unsupported files and enforces
+5,000 px per side and 4,000,000 pixels before decode. OCR runs locally through
+a fixed-argument, bounded, minimal-environment Tesseract subprocess on a
+re-encoded grayscale copy in a private temporary folder that is cleaned up;
+OCR text is untrusted page data and no temporary path is stored or returned.
+An optional operator reference-logo folder is local only: no assets are
+bundled or downloaded, and symlinks, oversized and malformed reference files
+are skipped. Brand names, logos, colours and similarity scores are supporting
+indicators, never proof of ownership or a match; unavailable analysis adds
+zero points. AI receives bounded OCR/brand text as untrusted data, never image
+bytes, and cannot override deterministic scoring. Local layout, typography and
+interface appearance analysis (2026-12-28) uses only the decoded pixels and OCR
+line boxes: the image is reduced to at most 256 px per side (65,536 pixels)
+before measurement, line boxes are mapped back to original coordinates, and
+all counts and ratios are bounded. It adds no browser, renderer, script
+execution, network request or image-input model. The values are supporting
+observations only; they cannot create points or override deterministic scoring.
+
+VirusTotal URL reputation is read only (`GET /api/v3/urls/{id}`) under its own
+`PHISHGUARD_VT_URL_ENABLED` switch (default true; set false to turn it off)
+and is probed by the pre-start guard when enabled. No code path submits a URL
+to VirusTotal. A "no
+record" answer never counts as clean, and zero pulses never count as benign.
+
+Configured CORS origins may preflight GET, POST, PUT and DELETE with the
+Content-Type header only; DELETE lets the website history remove a scan from
+the configured local UI origin.
+
+The analyst verdict (Phishing, Safe or Needs review) lives on the scan row and
+is never read by either scoring engine. Website URLs are rendered as defanged
+plain text in the UI and PDF, never as clickable links. The AI engine receives
+bounded normalized URL, page and provider evidence only, never page bytes or
+the verdict, and prompt-injection attempts on a page are reported as evidence.

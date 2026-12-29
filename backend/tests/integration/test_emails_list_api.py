@@ -38,8 +38,13 @@ def _settings(tmp_path: Path) -> Settings:
             "postgres_db": base.postgres_test_db,
             "agent_enabled": False,
             "agent_api_key": None,
+            "ai_scoring_enabled": False,
             "otx_api_key": None,
+            "otx_enabled": False,
+            "vt_enabled": False,
             "rdap_enabled": False,
+            "dns_checks_enabled": False,
+            "geo_enabled": False,
         }
     )
 
@@ -176,6 +181,76 @@ def test_source_filter_separates_uploads_from_collected_mail(
     # on is unchanged.
     everything = list_client.get("/api/v1/emails").json()
     assert everything["total"] == 1
+
+
+@pytest.mark.integration
+def test_investigated_filter_separates_analyzed_messages(
+    list_client: TestClient,
+) -> None:
+    """An upload is analyzed during ingestion, so it counts as investigated."""
+    upload = list_client.post(
+        "/api/v1/emails", content=MESSAGE, headers={"Content-Type": "message/rfc822"}
+    )
+    assert upload.status_code == 201
+    email_id = upload.json()["id"]
+
+    analyzed = list_client.get("/api/v1/emails", params={"investigated": "true"}).json()
+    assert [item["id"] for item in analyzed["items"]] == [email_id]
+    assert analyzed["total"] == 1
+
+    pending = list_client.get("/api/v1/emails", params={"investigated": "false"}).json()
+    assert pending == {"items": [], "total": 0, "limit": 25, "offset": 0}
+
+    everything = list_client.get("/api/v1/emails").json()
+    assert everything["total"] == 1
+
+
+@pytest.mark.integration
+def test_list_includes_the_analyst_verdict(list_client: TestClient) -> None:
+    """The inbox labels rows from the list response, so it must carry the verdict."""
+    upload = list_client.post(
+        "/api/v1/emails", content=MESSAGE, headers={"Content-Type": "message/rfc822"}
+    )
+    email_id = upload.json()["id"]
+
+    before = list_client.get("/api/v1/emails").json()["items"][0]
+    assert before["analyst_verdict"] is None
+
+    response = list_client.put(f"/api/v1/emails/{email_id}/verdict", json={"verdict": "malicious"})
+    assert response.status_code == 200
+
+    after = list_client.get("/api/v1/emails").json()["items"][0]
+    assert after["analyst_verdict"] == "malicious"
+
+
+@pytest.mark.integration
+def test_verdict_filter_separates_labels(list_client: TestClient) -> None:
+    """The inbox filter shows one label, or the rows with no label."""
+    ids = [
+        list_client.post(
+            "/api/v1/emails",
+            content=MESSAGE.replace(b"list1@", f"verdict{i}@".encode()),
+            headers={"Content-Type": "message/rfc822"},
+        ).json()["id"]
+        for i in range(3)
+    ]
+    list_client.put(f"/api/v1/emails/{ids[0]}/verdict", json={"verdict": "malicious"})
+    list_client.put(f"/api/v1/emails/{ids[1]}/verdict", json={"verdict": "safe"})
+
+    malicious = list_client.get("/api/v1/emails", params={"verdict": "malicious"}).json()
+    assert [item["id"] for item in malicious["items"]] == [ids[0]]
+    assert malicious["total"] == 1
+
+    safe = list_client.get("/api/v1/emails", params={"verdict": "safe"}).json()
+    assert [item["id"] for item in safe["items"]] == [ids[1]]
+    assert safe["total"] == 1
+
+    unlabelled = list_client.get("/api/v1/emails", params={"verdict": "none"}).json()
+    assert [item["id"] for item in unlabelled["items"]] == [ids[2]]
+    assert unlabelled["total"] == 1
+
+    everything = list_client.get("/api/v1/emails").json()
+    assert everything["total"] == 3
 
 
 @pytest.mark.integration

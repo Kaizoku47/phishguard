@@ -388,6 +388,102 @@ describe('Phase 4.2 detailed report sections', () => {
     expect(screen.getByText(/not malware scanning/)).toBeTruthy();
   });
 
+  it('shows both providers in the attachment intelligence cell', () => {
+    const sha = 'a'.repeat(64);
+    const bundle = bundleFixture({
+      attachments: {
+        items: [{
+          part_index: 1,
+          category: 'attachment',
+          filename: 'invoice.pdf',
+          declared_content_type: 'application/pdf',
+          detected_content_type: 'application/pdf',
+          size_bytes: 16,
+          sha256: sha,
+          decode_ok: true,
+        }],
+      },
+      report: reportFixture({
+        intelligence: {
+          domains: {},
+          hashes: { [sha]: { provider: 'otx', reputation: 0, pulse_count: 50 } },
+          vt_hashes: {
+            [sha]: { provider: 'virustotal', found: true, malicious: 12, engines_total: 71 },
+          },
+          missing: [],
+        },
+      }),
+    });
+    render(<AttachmentAnalysisSection bundle={bundle} />);
+
+    expect(screen.getByText(/pulses 50/)).toBeTruthy();
+    expect(screen.getByText('VirusTotal 12 of 71 engines flagged it')).toBeTruthy();
+    expect(screen.queryByText(/VirusTotal.*clean/)).toBeNull();
+  });
+
+  it('marks a digest with no provider record as unknown, not clean', () => {
+    const sha = 'a'.repeat(64);
+    const bundle = bundleFixture({
+      attachments: {
+        items: [{
+          part_index: 1,
+          category: 'attachment',
+          filename: 'notes.txt',
+          declared_content_type: 'text/plain',
+          detected_content_type: 'text/plain',
+          size_bytes: 8,
+          sha256: sha,
+          decode_ok: true,
+        }],
+      },
+      report: reportFixture({
+        intelligence: {
+          domains: {},
+          hashes: {},
+          vt_hashes: { [sha]: { provider: 'virustotal', found: false } },
+          missing: [],
+        },
+      }),
+    });
+    render(<AttachmentAnalysisSection bundle={bundle} />);
+
+    expect(screen.getByText(/VirusTotal no record of this digest — not a clean verdict/)).toBeTruthy();
+  });
+
+  it('lists the digest-hit and risky-name signals as attachment findings', () => {
+    const sha = 'a'.repeat(64);
+    const bundle = bundleFixture({
+      attachments: {
+        items: [{
+          part_index: 1,
+          category: 'attachment',
+          filename: 'invoice.pdf.exe',
+          declared_content_type: 'application/pdf',
+          detected_content_type: 'application/octet-stream',
+          size_bytes: 16,
+          sha256: sha,
+          decode_ok: true,
+        }],
+      },
+      report: reportFixture({
+        signals: [
+          { id: 'attachment_risky_extension', severity: 'high', contribution: 18, reason: 'Executable name.', evaluated: true },
+          { id: 'attachment_hash_reputation_hit', severity: 'high', contribution: 20, reason: 'Digest in pulses.', evaluated: true },
+        ],
+        intelligence: {
+          domains: {},
+          hashes: { [sha]: { provider: 'otx', reputation: 0, pulse_count: 4 } },
+          missing: [],
+        },
+      }),
+    });
+    render(<AttachmentAnalysisSection bundle={bundle} />);
+
+    expect(screen.queryByText(/No attachment-related deterministic signals/)).toBeNull();
+    expect(screen.getByText(/Attachment name is executable or double-extensioned · high · 18 points/)).toBeTruthy();
+    expect(screen.getByText(/Attachment digest appears in threat-intelligence pulses · high · 20 points/)).toBeTruthy();
+  });
+
   it('marks undecodable attachment digest unavailable', () => {
     const bundle = bundleFixture({
       attachments: {
@@ -431,6 +527,50 @@ describe('Phase 4.2 detailed report sections', () => {
     // The domain table has a row; URL and hash are empty and say so.
     expect(screen.getAllByText(/No results were returned. This does not mean the indicator is benign./)).toHaveLength(2);
     expect(screen.getByText(/Zero pulses or null values are not proof of benign status/)).toBeTruthy();
+  });
+
+  it('shows the digest consensus with engine counts and no verdict wording', () => {
+    const digest = 'a'.repeat(64);
+    const bundle = bundleFixture({
+      report: reportFixture({
+        intelligence: {
+          domains: {},
+          hashes: {},
+          vt_hashes: {
+            [digest]: {
+              provider: 'virustotal',
+              found: true,
+              malicious: 12,
+              engines_total: 71,
+              first_submission_at: '2025-12-06T00:00:00Z',
+              times_submitted: 42,
+              suggested_threat_label: 'trojan.invoice',
+            },
+            ['b'.repeat(64)]: { provider: 'virustotal', found: false },
+          },
+          missing: [],
+        },
+      }),
+    });
+    render(<ThreatIntelligenceSection bundle={bundle} />);
+
+    expect(screen.getByText('Digest consensus (VirusTotal)')).toBeTruthy();
+    expect(screen.getByText('12 of 71 engines')).toBeTruthy();
+    expect(screen.getByText('2025-12-06')).toBeTruthy();
+    expect(screen.getByText('trojan.invoice')).toBeTruthy();
+    // "No record" is an answer, not a clean bill of health.
+    expect(screen.getByText(/No record of this digest — not a clean verdict/)).toBeTruthy();
+    expect(screen.queryByText(/\bsafe\b/)).toBeNull();
+  });
+
+  it('omits the consensus table when no digest was looked up', () => {
+    const bundle = bundleFixture({
+      report: reportFixture({
+        intelligence: { domains: {}, hashes: {}, missing: [] },
+      }),
+    });
+    render(<ThreatIntelligenceSection bundle={bundle} />);
+    expect(screen.queryByText(/Digest consensus/)).toBeNull();
   });
 
   it('lists URL indicators and marks a zero record as no community data', () => {
@@ -564,12 +704,54 @@ describe('Phase 4.2 detailed report sections', () => {
     });
     render(<FinalAssessmentSection bundle={bundle} />);
 
-    expect(screen.getByText('0 / 100')).toBeTruthy();
-    expect(screen.getByText('low risk band')).toBeTruthy();
+    expect(screen.getAllByText('0 / 100').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('low risk band').length).toBeGreaterThan(0);
     expect(screen.getByText(/Date header missing or unreadable · high · 5 points/)).toBeTruthy();
     expect(screen.getByText(/Verify SPF, DKIM and DMARC at the real receiving mail gateway/)).toBeTruthy();
     expect(screen.getByText(/AI-generated narrative is currently unavailable/)).toBeTruthy();
     expect(screen.queryByText(/definitively phishing/i)).toBeNull();
+  });
+
+  it('shows the combined score beside the deterministic score and the AI findings', () => {
+    const bundle = bundleFixture({
+      report: reportFixture({
+        score: 60,
+        risk_band: 'high',
+        combined_score: 75,
+        combined_band: 'high',
+        ai_status: 'available',
+        ai_score: 15,
+        ai_findings: [
+          {
+            id: 'ai_credential_harvesting',
+            base_points: 15,
+            points: 8,
+            counted: true,
+            shared_signals: ['display_name_brand_mismatch'],
+            label: 'Credential harvesting intent',
+            reason: 'Asks to confirm a password.',
+          },
+          {
+            id: 'ai_urgency_manipulation',
+            points: 6,
+            counted: true,
+            label: 'Urgency manipulation',
+            reason: 'Account closes today.',
+          },
+        ],
+      }),
+    });
+    render(<FinalAssessmentSection bundle={bundle} />);
+
+    expect(screen.getByText('75 / 100')).toBeTruthy();
+    expect(screen.getByText('60 / 100')).toBeTruthy();
+    expect(
+      screen.getByText(
+        /Credential harvesting intent · 8 points \(reduced from 15 for shared evidence\) · Asks to confirm a password\./,
+      ),
+    ).toBeTruthy();
+    expect(screen.getByText(/Urgency manipulation · 6 points · Account closes today\./)).toBeTruthy();
+    expect(screen.getByText('AI engine added 15 point(s) from its findings.')).toBeTruthy();
   });
 
   it('names the analyst verdict as a human decision and keeps it apart from the score', () => {

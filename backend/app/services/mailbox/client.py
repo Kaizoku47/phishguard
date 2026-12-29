@@ -19,6 +19,7 @@ Security decisions in this module:
 
 from __future__ import annotations
 
+import base64
 import imaplib
 import re
 import ssl
@@ -73,6 +74,31 @@ class ImapSession:
         non-default folder was configured.
         """
         return quote_mailbox(self.folder)
+
+    def list_folders(self) -> list[str]:
+        """Return selectable folder names, decoded from IMAP modified UTF-7."""
+        try:
+            typ, data = self.connection.list()
+        except (IMAP_ERROR, OSError):
+            raise MailboxError("folder_list_failed") from None
+        if typ != "OK":
+            raise MailboxError("folder_list_failed")
+
+        folders: set[str] = set()
+        for raw in data or []:
+            if not isinstance(raw, bytes):
+                continue
+            parsed = _parse_list_entry(raw)
+            if parsed is None:
+                continue
+            flags, name = parsed
+            if not name or "\\noselect" in flags.lower():
+                continue
+            folders.add(name)
+            # Keep a broken provider from producing an unbounded picker.
+            if len(folders) >= 500:
+                break
+        return sorted(folders, key=lambda name: (name.casefold() != "inbox", name.casefold()))
 
     def max_uid(self) -> int:
         """The highest UID currently in the folder, or 0 when it is empty."""
@@ -178,6 +204,82 @@ class ImapSession:
                     raise MailboxError("empty_message")
                 return FetchedMessage(uid=uid, size_bytes=len(payload), payload=payload)
         raise MailboxError("fetch_failed")
+
+
+def _parse_list_entry(raw: bytes) -> tuple[str, str] | None:
+    """Split one ``LIST`` response into (flags, folder name).
+
+    A IMAP LIST reply looks like ``(\\HasChildren \\Noselect) "/" "[Gmail]/All Mail"``.
+    Splitting on whitespace is wrong: the flag list itself contains spaces, so
+    the delimiter and the quoted name end up glued together and every folder
+    renders as ``/" [Gmail]/All Mail``. This walks the reply instead: the flag
+    list is parenthesised, the delimiter is quoted, and the name is either a
+    quoted string (with backslash escapes) or an unquoted atom.
+    """
+    text = raw.decode("utf-8", "replace").strip()
+    if not text.startswith("("):
+        return None
+    closing = text.find(")")
+    if closing == -1:
+        return None
+    flags = text[1:closing]
+    rest = text[closing + 1 :].lstrip()
+
+    # Delimiter: either a quoted string ("/" or ".") or NIL.
+    if rest.startswith('"'):
+        end = rest.find('"', 1)
+        if end == -1:
+            return None
+        rest = rest[end + 1 :].lstrip()
+    elif rest[:3].upper() == "NIL":
+        rest = rest[3:].lstrip()
+    else:
+        return None
+
+    if not rest:
+        return None
+
+    if rest.startswith('"'):
+        name, _ = _unquote(rest)
+    else:
+        # Unquoted atom: everything up to the first space.
+        name = rest.split(None, 1)[0]
+
+    return flags, _decode_mailbox(name)
+
+
+def _unquote(text: str) -> tuple[str, str]:
+    """Read one quoted string, honouring ``\\"`` and ``\\\\`` escapes."""
+    out: list[str] = []
+    index = 1
+    while index < len(text):
+        char = text[index]
+        if char == "\\" and index + 1 < len(text):
+            out.append(text[index + 1])
+            index += 2
+            continue
+        if char == '"':
+            return "".join(out), text[index + 1 :]
+        out.append(char)
+        index += 1
+    return "".join(out), ""
+
+
+def _decode_mailbox(value: str) -> str:
+    """Decode modified UTF-7, used by providers for non-ASCII folder names."""
+
+    def decode_match(match: re.Match[str]) -> str:
+        encoded = match.group(1)
+        if encoded == "-":
+            return "&"
+        try:
+            raw = base64.b64decode(encoded + "=" * (-len(encoded) % 4), validate=True)
+            return raw.decode("utf-16-be")
+        except (ValueError, UnicodeDecodeError):
+            # Never let a malformed server name break the connection.
+            return ""
+
+    return re.sub(r"&([^-]*)-", decode_match, value)
 
 
 def quote_mailbox(name: str) -> str:

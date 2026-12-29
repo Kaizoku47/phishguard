@@ -44,8 +44,13 @@ def _settings(tmp_path: Path) -> Settings:
             "postgres_db": base.postgres_test_db,
             "agent_enabled": False,
             "agent_api_key": None,
+            "ai_scoring_enabled": False,
             "otx_api_key": None,
+            "otx_enabled": False,
+            "vt_enabled": False,
             "rdap_enabled": False,
+            "dns_checks_enabled": False,
+            "geo_enabled": False,
         }
     )
 

@@ -9,11 +9,13 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from app.api.v1 import emails as emails_module
 from app.core.config import Settings
 from app.main import create_app
+from app.services.analysis import progress
 from fastapi.testclient import TestClient
 
 
@@ -117,3 +119,85 @@ def test_stale_authorization_header_is_not_required_or_rejected(make_client) -> 
 
     assert without.status_code == with_header.status_code == 422
     assert without.json() == with_header.json() == {"detail": "Request could not be processed."}
+
+
+def test_investigation_progress_returns_only_the_stage(make_client) -> None:
+    key = uuid4()
+    progress.set_investigation_stage(key, progress.STAGE_INTELLIGENCE_DNS)
+    try:
+        with make_client() as client:
+            active = client.get(f"/api/v1/investigation-progress/{key}")
+            idle_key = uuid4()
+            idle = client.get(f"/api/v1/investigation-progress/{idle_key}")
+            invalid = client.get("/api/v1/investigation-progress/not-a-uuid")
+    finally:
+        progress.clear_investigation_stage(key)
+
+    assert active.status_code == 200
+    assert active.json() == {"stage": "intelligence_dns"}
+    assert idle.status_code == 200
+    assert idle.json() == {"stage": None}
+    assert invalid.status_code == 422
+
+
+def test_upload_forwards_a_valid_progress_key(make_client, monkeypatch: pytest.MonkeyPatch) -> None:
+    key = uuid4()
+    called: dict[str, Any] = {}
+
+    async def fake_ingest(
+        chunks, content_type, settings, store, session_factory, semaphore=None, progress_key=None
+    ):
+        called["progress_key"] = progress_key
+        return {
+            "id": "6f1c2e44-1b6d-4b3f-9d21-6f2a9b7c1d40",
+            "status": "parsed",
+            "parse_status": "ok",
+            "size_bytes": 4,
+            "sha256": "0" * 64,
+            "received_at": None,
+        }
+
+    monkeypatch.setattr(emails_module, "ingest_message", fake_ingest)
+    with make_client() as client:
+        response = client.post(
+            "/api/v1/emails",
+            content=b"body",
+            headers={
+                "Content-Type": "message/rfc822",
+                "X-Investigation-Progress": str(key),
+            },
+        )
+
+    assert response.status_code == 201
+    assert called["progress_key"] == key
+
+
+def test_upload_ignores_an_invalid_progress_key(
+    make_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    called: dict[str, Any] = {}
+
+    async def fake_ingest(chunks, content_type, settings, store, session_factory, semaphore=None):
+        called["called"] = True
+        return {
+            "id": "6f1c2e44-1b6d-4b3f-9d21-6f2a9b7c1d40",
+            "status": "parsed",
+            "parse_status": "ok",
+            "size_bytes": 4,
+            "sha256": "0" * 64,
+            "received_at": None,
+        }
+
+    monkeypatch.setattr(emails_module, "ingest_message", fake_ingest)
+    with make_client() as client:
+        response = client.post(
+            "/api/v1/emails",
+            content=b"body",
+            headers={
+                "Content-Type": "message/rfc822",
+                "X-Investigation-Progress": "not-a-uuid",
+            },
+        )
+
+    assert response.status_code == 201
+    assert called["called"] is True

@@ -31,6 +31,7 @@ from app.models.base import Base
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from app.models.email_evidence import EmailEvidence
+    from app.models.website_scan import WebsiteScan
 
 EVENT_UPLOADED = "uploaded"
 EVENT_DELETED = "deleted"
@@ -65,6 +66,7 @@ class AuditEvent(Base):
     __table_args__ = (
         Index("ix_audit_events_occurred_at", "occurred_at"),
         Index("ix_audit_events_email_evidence_id", "email_evidence_id"),
+        Index("ix_audit_events_website_scan_id", "website_scan_id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -80,11 +82,19 @@ class AuditEvent(Base):
         ForeignKey("email_evidence.id", ondelete="SET NULL"),
         nullable=True,
     )
+    # Nullable for the same reason: a website audit record outlives a physical
+    # delete of its scan row.
+    website_scan_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid,
+        ForeignKey("website_scans.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     # Counts, digests and reason codes only. Never content.
     detail: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     actor: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
     email_evidence: Mapped[EmailEvidence | None] = relationship(back_populates="audit_events")
+    website_scan: Mapped[WebsiteScan | None] = relationship()
 
 
 __all__ = ["AUDIT_EVENT_TYPES", "AuditEvent"]

@@ -28,13 +28,19 @@ from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urlparse
 
-from app.core.config import Settings
+from app.core.config import (
+    AIProviderConfig,
+    Settings,
+    has_usable_ai_provider,
+    usable_ai_providers,
+)
 from app.models.analysis_result import (
     NARRATIVE_AVAILABLE,
     NARRATIVE_DISABLED,
     NARRATIVE_FAILED,
     NARRATIVE_UNAVAILABLE,
 )
+from app.services.ai_endpoint import resolve_api_mode
 from app.services.analysis.intel import (
     IntelligenceUnavailableError,
     _is_unsafe_address,
@@ -44,12 +50,16 @@ from app.services.analysis.intel import (
 logger = logging.getLogger(__name__)
 
 MAX_RESPONSE_BYTES = 512 * 1024
+MAX_MODELS_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_MODELS = 1000
 MAX_NARRATIVE_CHARS = 8000
 MAX_TOOL_CALLS_PER_STEP = 4
 MAX_FINDINGS = 20
 MAX_FINDING_CHARS = 2000
 MAX_ARGUMENT_CHARS = 2000
 RETRY_BACKOFF_SECONDS = 1.0
+#: Each provider gets at most this many tries before the next provider is used.
+MAX_PROVIDER_ATTEMPTS = 3
 READ_CHUNK_BYTES = 8192
 NIM_PORT = 443
 # Bounded DNS resources: at most two resolver calls run at once and at most
@@ -201,9 +211,18 @@ class AgentOutcome:
 class AgentProviderError(Exception):
     """A bounded failure reason safe for the database and the report."""
 
-    def __init__(self, status: str, reason: str) -> None:
+    def __init__(
+        self,
+        status: str,
+        reason: str,
+        *,
+        retry_after: int | None = None,
+        retryable: bool = True,
+    ) -> None:
         self.status = status
         self.reason = reason
+        self.retry_after = retry_after
+        self.retryable = retryable
         super().__init__(reason)
 
 
@@ -275,7 +294,7 @@ def _retry_after_seconds(value: str | None) -> int | None:
         seconds = int((retry_at.astimezone(UTC) - datetime.now(UTC)).total_seconds())
     if seconds < 0:
         return 0
-    return seconds if seconds <= 60 else None
+    return seconds
 
 
 def _apply_timeout(target: Any, seconds: float) -> None:
@@ -363,6 +382,18 @@ def _wait_for_dns(future: Any, timeout: float) -> Any:
     return future.result(timeout=timeout)
 
 
+def _forbidden_custom_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Block link-local/metadata targets on an operator-configured endpoint.
+
+    Loopback and private addresses are allowed here so a local or LAN model
+    server works. The default NVIDIA host keeps the stricter public-only rule.
+    """
+    candidate = address
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        candidate = address.ipv4_mapped
+    return candidate.is_link_local or candidate.is_multicast or candidate.is_unspecified
+
+
 def _resolve_and_validate(host: str, deadline: float | None = None) -> tuple[str, ...]:
     """Resolve once under a bounded caller-facing deadline.
 
@@ -414,7 +445,9 @@ def _resolve_and_validate(host: str, deadline: float | None = None) -> tuple[str
             address = ipaddress.ip_address(raw)
         except ValueError:
             raise AgentProviderError(NARRATIVE_UNAVAILABLE, "provider error") from None
-        if _is_unsafe_address(address):
+        strict = host == "integrate.api.nvidia.com"
+        blocked = _is_unsafe_address(address) if strict else _forbidden_custom_address(address)
+        if blocked:
             raise AgentProviderError(NARRATIVE_UNAVAILABLE, "provider error") from None
         validated.append(str(address))
 
@@ -513,6 +546,35 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             raise
 
 
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """Plain HTTP connection to a pre-validated IP (loopback model servers only)."""
+
+    def __init__(
+        self, host: str, address: str, deadline: float | None = None, **kwargs: Any
+    ) -> None:
+        super().__init__(host, **kwargs)
+        self._pinned_address = address
+        self._deadline = deadline
+
+    def connect(self) -> None:
+        family = socket.AF_INET6 if ":" in self._pinned_address else socket.AF_INET
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        try:
+            if self.timeout is not None:
+                limit = self.timeout
+                if self._deadline is not None:
+                    limit = min(limit, _remaining(self._deadline))
+                if limit <= 0:
+                    raise TimeoutError("provider timeout")
+                sock.settimeout(limit)
+            sock.connect(_sockaddr(self._pinned_address, self.port))
+            self.sock = sock
+        except BaseException:
+            with contextlib.suppress(OSError):
+                sock.close()
+            raise
+
+
 def _read_capped(response: http.client.HTTPResponse, maximum: int, deadline: float) -> bytes:
     chunks: list[bytes] = []
     total = 0
@@ -533,50 +595,79 @@ def _read_capped(response: http.client.HTTPResponse, maximum: int, deadline: flo
     return b"".join(chunks)
 
 
-def _post_chat_completion(
-    settings: Settings, messages: list[dict[str, Any]], deadline: float | None = None
-) -> dict[str, Any]:
-    """Make one bounded NVIDIA NIM chat-completions request within the deadline."""
-    if deadline is None:
-        deadline = time.monotonic() + settings.agent_timeout_seconds
-    parsed = urlparse(settings.agent_base_url)
-    path = parsed.path.rstrip("/") + "/chat/completions"
+def _effective_api_mode(settings: Settings) -> str:
+    """Resolve auto-detect once for the saved endpoint."""
+    configured = getattr(settings, "agent_api_mode", "auto")
+    return resolve_api_mode(configured, settings.agent_base_url)
+
+
+def _endpoint_path(base_url: str, suffix: str) -> str:
+    return urlparse(base_url).path.rstrip("/") + "/" + suffix.lstrip("/")
+
+
+def _provider_headers(settings: Settings, api_mode: str, *, json_body: bool) -> dict[str, str]:
     key = settings.agent_api_key.get_secret_value() if settings.agent_api_key else ""
-    payload = json.dumps(
-        {
-            "model": settings.agent_model,
-            "messages": messages,
-            "tools": list(_TOOL_DEFINITIONS),
-            "tool_choice": "auto",
-            "temperature": 0,
-            "max_tokens": 1024,
-            "stream": False,
-        }
-    ).encode("utf-8")
     headers = {
-        "Authorization": f"Bearer {key}",
-        "Content-Type": "application/json",
         "Accept": "application/json",
         "User-Agent": "phishguard-backend/2.3.7",
     }
-    addresses = _resolve_and_validate(parsed.hostname, deadline)
-    address = addresses[0]
+    if json_body:
+        headers["Content-Type"] = "application/json"
+    if api_mode == "claude":
+        if key:
+            headers["x-api-key"] = key
+        headers["anthropic-version"] = "2023-06-01"
+    elif key:
+        headers["Authorization"] = f"Bearer {key}"
+    return headers
 
-    for attempt in range(2):
+
+def _send_provider_request(
+    settings: Settings,
+    method: str,
+    path: str,
+    payload: bytes | None,
+    headers: dict[str, str],
+    deadline: float,
+    *,
+    max_bytes: int | None = None,
+) -> dict[str, Any]:
+    """Send one bounded request to the configured endpoint within the deadline.
+
+    One call is one try. The try limit and fallback live in the caller so the
+    per-provider count stays in one place.
+    """
+    limit_bytes = MAX_RESPONSE_BYTES if max_bytes is None else max_bytes
+    parsed = urlparse(settings.agent_base_url)
+    addresses = _resolve_and_validate(parsed.hostname, deadline)
+    use_http = parsed.scheme == "http"
+    port = parsed.port or (80 if use_http else NIM_PORT)
+
+    status = 0
+    retry_after: int | None = None
+    raw = b""
+    connected = False
+    for address in addresses:
         remaining = _remaining(deadline)
         if remaining <= 0:
             raise AgentProviderError(NARRATIVE_UNAVAILABLE, "provider timeout")
-        connection = _PinnedHTTPSConnection(
-            parsed.hostname,
-            address,
-            deadline=deadline,
-            port=parsed.port or NIM_PORT,
-            timeout=min(settings.agent_timeout_seconds, remaining),
-            context=ssl.create_default_context(),
-        )
+        timeout = min(settings.agent_timeout_seconds, remaining)
+        if use_http:
+            connection: Any = _PinnedHTTPConnection(
+                parsed.hostname, address, deadline=deadline, port=port, timeout=timeout
+            )
+        else:
+            connection = _PinnedHTTPSConnection(
+                parsed.hostname,
+                address,
+                deadline=deadline,
+                port=port,
+                timeout=timeout,
+                context=ssl.create_default_context(),
+            )
         try:
             _apply_timeout(connection, remaining)
-            connection.request("POST", path, body=payload, headers=headers)
+            connection.request(method, path, body=payload, headers=headers)
             remaining = _remaining(deadline)
             if remaining <= 0:
                 raise AgentProviderError(NARRATIVE_UNAVAILABLE, "provider timeout")
@@ -584,35 +675,372 @@ def _post_chat_completion(
             response = connection.getresponse()
             status = response.status
             retry_after = _retry_after_seconds(response.getheader("Retry-After"))
-            raw = _read_capped(response, MAX_RESPONSE_BYTES, deadline)
+            raw = _read_capped(response, limit_bytes, deadline)
+            connected = True
+            break
         except TimeoutError:
             raise AgentProviderError(NARRATIVE_UNAVAILABLE, "provider timeout") from None
         except (OSError, ssl.SSLError, http.client.HTTPException):
-            raise AgentProviderError(NARRATIVE_UNAVAILABLE, "provider error") from None
+            # Try the next validated address (for example IPv4 after an
+            # unreachable IPv6 route) before declaring the provider down.
+            continue
         finally:
             connection.close()
+    if not connected:
+        raise AgentProviderError(NARRATIVE_UNAVAILABLE, "provider error")
 
-        if status == 429:
-            if attempt == 0 and retry_after is not None:
-                _bounded_sleep(retry_after, deadline)
-                continue
-            raise AgentProviderError(NARRATIVE_UNAVAILABLE, "quota exceeded")
-        if status >= 500 and attempt == 0:
-            _bounded_sleep(RETRY_BACKOFF_SECONDS, deadline)
+    if status == 429:
+        raise AgentProviderError(NARRATIVE_UNAVAILABLE, "quota exceeded", retry_after=retry_after)
+    if status in (401, 403):
+        raise AgentProviderError(NARRATIVE_UNAVAILABLE, "unauthorized", retryable=False)
+    if status != 200:
+        raise AgentProviderError(NARRATIVE_UNAVAILABLE, "provider error")
+
+    try:
+        decoded = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise AgentProviderError(
+            NARRATIVE_FAILED,
+            "provider returned an unusable response",
+            retryable=False,
+        ) from None
+    if not isinstance(decoded, dict):
+        raise AgentProviderError(
+            NARRATIVE_FAILED,
+            "provider returned an unusable response",
+            retryable=False,
+        )
+    return decoded
+
+
+def _attempt_delay(exc: AgentProviderError) -> float | None:
+    """Delay before the next try on the same provider, or None to move on."""
+    if not exc.retryable or exc.status == NARRATIVE_FAILED:
+        return None
+    if exc.reason == "quota exceeded":
+        if exc.retry_after is None:
+            return RETRY_BACKOFF_SECONDS
+        if exc.retry_after > 60:
+            return None
+        return float(exc.retry_after)
+    return RETRY_BACKOFF_SECONDS
+
+
+def _request_with_attempts(call: Any, deadline: float) -> dict[str, Any]:
+    """Run one provider call up to ``MAX_PROVIDER_ATTEMPTS`` times."""
+    last_error: AgentProviderError | None = None
+    for attempt in range(MAX_PROVIDER_ATTEMPTS):
+        try:
+            return call()
+        except AgentProviderError as exc:
+            last_error = exc
+            delay = _attempt_delay(exc)
+            if attempt == MAX_PROVIDER_ATTEMPTS - 1 or delay is None:
+                raise
+            _bounded_sleep(delay, deadline)
+    raise last_error  # pragma: no cover
+
+
+def _settings_for_provider(settings: Settings, provider: AIProviderConfig) -> Settings:
+    """Scalar Settings view for one provider, so the transport stays shared."""
+    return settings.model_copy(
+        update={
+            "agent_provider": "custom",
+            "agent_base_url": provider.base_url,
+            "agent_model": provider.model,
+            "agent_api_mode": provider.api_mode,
+            "agent_context_tokens": provider.context_tokens,
+            "agent_display_name": provider.name,
+            "agent_needs_api_key": provider.needs_api_key,
+            "agent_api_key": provider.api_key,
+            "agent_providers": (),
+        }
+    )
+
+
+def _append_anthropic_message(
+    messages: list[dict[str, Any]], role: str, blocks: list[dict[str, Any]]
+) -> None:
+    if messages and messages[-1]["role"] == role:
+        messages[-1]["content"].extend(blocks)
+    else:
+        messages.append({"role": role, "content": list(blocks)})
+
+
+def _anthropic_request(
+    settings: Settings,
+    messages: list[dict[str, Any]],
+    *,
+    use_tools: bool,
+    max_tokens: int,
+) -> dict[str, Any]:
+    """Translate the shared chat messages into the Anthropic Messages shape."""
+    system_parts: list[str] = []
+    converted: list[dict[str, Any]] = []
+    for message in messages:
+        role = message.get("role")
+        content = message.get("content")
+        if role == "system":
+            if isinstance(content, str) and content:
+                system_parts.append(content)
             continue
-        if status != 200:
-            raise AgentProviderError(NARRATIVE_UNAVAILABLE, "provider error")
+        if role == "tool":
+            _append_anthropic_message(
+                converted,
+                "user",
+                [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": str(message.get("tool_call_id") or ""),
+                        "content": content if isinstance(content, str) else "",
+                    }
+                ],
+            )
+            continue
+        if role == "assistant":
+            blocks: list[dict[str, Any]] = []
+            if isinstance(content, str) and content:
+                blocks.append({"type": "text", "text": content})
+            for call in message.get("tool_calls") or []:
+                if not isinstance(call, dict):
+                    continue
+                function = call.get("function") if isinstance(call.get("function"), dict) else {}
+                raw_arguments = function.get("arguments")
+                try:
+                    parsed_arguments = (
+                        json.loads(raw_arguments)
+                        if isinstance(raw_arguments, str)
+                        else raw_arguments
+                    )
+                except json.JSONDecodeError:
+                    parsed_arguments = {}
+                if not isinstance(parsed_arguments, dict):
+                    parsed_arguments = {}
+                blocks.append(
+                    {
+                        "type": "tool_use",
+                        "id": str(call.get("id") or ""),
+                        "name": str(function.get("name") or ""),
+                        "input": parsed_arguments,
+                    }
+                )
+            if blocks:
+                _append_anthropic_message(converted, "assistant", blocks)
+            continue
+        _append_anthropic_message(
+            converted,
+            "user",
+            [{"type": "text", "text": content if isinstance(content, str) else ""}],
+        )
+
+    body: dict[str, Any] = {
+        "model": settings.agent_model,
+        "max_tokens": max_tokens,
+        "temperature": 0,
+        "messages": converted,
+    }
+    if system_parts:
+        body["system"] = "\n\n".join(system_parts)
+    if use_tools:
+        body["tools"] = [
+            {
+                "name": tool["function"]["name"],
+                "description": tool["function"]["description"],
+                "input_schema": tool["function"]["parameters"],
+            }
+            for tool in _TOOL_DEFINITIONS
+        ]
+        body["tool_choice"] = {"type": "auto"}
+    return body
+
+
+def _anthropic_to_openai(payload: dict[str, Any]) -> dict[str, Any]:
+    """Normalize an Anthropic Messages answer to the shared choices shape."""
+    content = payload.get("content")
+    if not isinstance(content, list):
+        raise AgentProviderError(NARRATIVE_FAILED, "provider returned an unusable response")
+    text_parts: list[str] = []
+    tool_calls: list[dict[str, Any]] = []
+    for block in content:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "text" and isinstance(block.get("text"), str):
+            text_parts.append(block["text"])
+        elif block.get("type") == "tool_use":
+            tool_calls.append(
+                {
+                    "id": str(block.get("id") or ""),
+                    "type": "function",
+                    "function": {
+                        "name": str(block.get("name") or ""),
+                        "arguments": json.dumps(block.get("input") or {}),
+                    },
+                }
+            )
+    stop_reason = payload.get("stop_reason")
+    mapping = {
+        "end_turn": "stop",
+        "stop_sequence": "stop",
+        "tool_use": "tool_calls",
+        "max_tokens": "length",
+    }
+    fallback = stop_reason if isinstance(stop_reason, str) else "stop"
+    finish_reason = mapping.get(str(stop_reason), fallback)
+    return {
+        "choices": [
+            {
+                "message": {"content": "".join(text_parts), "tool_calls": tool_calls},
+                "finish_reason": finish_reason,
+            }
+        ]
+    }
+
+
+def _post_chat_completion_once(
+    settings: Settings,
+    messages: list[dict[str, Any]],
+    deadline: float,
+    *,
+    use_tools: bool = True,
+    max_tokens: int = 1024,
+) -> dict[str, Any]:
+    """Make one bounded chat request to one provider."""
+    mode = _effective_api_mode(settings)
+    suffix = "/messages" if mode == "claude" else "/chat/completions"
+    path = _endpoint_path(settings.agent_base_url, suffix)
+    if mode == "claude":
+        body = _anthropic_request(settings, messages, use_tools=use_tools, max_tokens=max_tokens)
+    else:
+        body = {
+            "model": settings.agent_model,
+            "messages": messages,
+            "temperature": 0,
+            "max_tokens": max_tokens,
+            "stream": False,
+        }
+        if use_tools:
+            body["tools"] = list(_TOOL_DEFINITIONS)
+            body["tool_choice"] = "auto"
+    payload = json.dumps(body).encode("utf-8")
+    headers = _provider_headers(settings, mode, json_body=True)
+    decoded = _send_provider_request(settings, "POST", path, payload, headers, deadline)
+    if mode == "claude":
+        decoded = _anthropic_to_openai(decoded)
+    if not isinstance(decoded.get("choices"), list):
+        raise AgentProviderError(
+            NARRATIVE_FAILED,
+            "provider returned an unusable response",
+            retryable=False,
+        )
+    return decoded
+
+
+def _post_chat_completion(
+    settings: Settings,
+    messages: list[dict[str, Any]],
+    deadline: float | None = None,
+    *,
+    use_tools: bool = True,
+    max_tokens: int = 1024,
+) -> dict[str, Any]:
+    """Call providers in order until one answers.
+
+    Each provider gets at most ``MAX_PROVIDER_ATTEMPTS`` tries on its own
+    default model. A failed provider passes to the next one; only when every
+    provider is exhausted does the last failure reach the caller.
+    """
+    providers = usable_ai_providers(settings)
+    if not providers:
+        raise AgentProviderError(NARRATIVE_UNAVAILABLE, "api_key_not_configured")
+    overall_deadline = deadline
+    if overall_deadline is None:
+        overall_deadline = time.monotonic() + (settings.agent_timeout_seconds * len(providers))
+    last_error: AgentProviderError | None = None
+    for index, provider in enumerate(providers):
+        remaining = _remaining(overall_deadline)
+        if remaining <= 0:
+            break
+        if len(providers) == 1:
+            provider_deadline = overall_deadline
+        else:
+            share = remaining / (len(providers) - index)
+            provider_deadline = min(
+                overall_deadline,
+                time.monotonic() + min(float(settings.agent_timeout_seconds), share),
+            )
+        provider_settings = _settings_for_provider(settings, provider)
+
+        def call(
+            attempt_settings: Settings = provider_settings,
+            attempt_deadline: float = provider_deadline,
+        ) -> dict[str, Any]:
+            return _post_chat_completion_once(
+                attempt_settings,
+                messages,
+                attempt_deadline,
+                use_tools=use_tools,
+                max_tokens=max_tokens,
+            )
 
         try:
-            decoded = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise AgentProviderError(
-                NARRATIVE_FAILED, "provider returned an unusable response"
-            ) from None
-        if not isinstance(decoded, dict) or not isinstance(decoded.get("choices"), list):
-            raise AgentProviderError(NARRATIVE_FAILED, "provider returned an unusable response")
-        return decoded
-    raise AgentProviderError(NARRATIVE_UNAVAILABLE, "provider error")  # pragma: no cover
+            return _request_with_attempts(call, provider_deadline)
+        except AgentProviderError as exc:
+            last_error = exc
+            continue
+    if last_error is None:
+        raise AgentProviderError(NARRATIVE_UNAVAILABLE, "provider timeout")
+    raise last_error
+
+
+def _context_tokens_for(entry: dict[str, Any]) -> int | None:
+    """Read a model context window from the common provider field names."""
+    candidates: list[Any] = [entry]
+    top_provider = entry.get("top_provider")
+    if isinstance(top_provider, dict):
+        candidates.append(top_provider)
+    for source in candidates:
+        for key in (
+            "context_length",
+            "context_window",
+            "max_context_length",
+            "max_input_tokens",
+            "max_model_len",
+        ):
+            value = source.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                return value
+    return None
+
+
+def list_models(settings: Settings) -> list[dict[str, Any]]:
+    """List available model ids from the configured endpoint.
+
+    Used by the Settings page to verify the base URL, key and API shape before
+    the model picker is shown, and by the save path to check the chosen model.
+    """
+    mode = _effective_api_mode(settings)
+    path = _endpoint_path(settings.agent_base_url, "/models")
+    headers = _provider_headers(settings, mode, json_body=False)
+    deadline = time.monotonic() + min(settings.agent_timeout_seconds, 30)
+    decoded = _request_with_attempts(
+        lambda: _send_provider_request(
+            settings, "GET", path, None, headers, deadline, max_bytes=MAX_MODELS_RESPONSE_BYTES
+        ),
+        deadline,
+    )
+    data = decoded.get("data")
+    if not isinstance(data, list):
+        raise AgentProviderError(NARRATIVE_FAILED, "provider returned an unusable response")
+    models: list[dict[str, Any]] = []
+    for item in data[:MAX_MODELS]:
+        if not isinstance(item, dict):
+            continue
+        model_id = item.get("id")
+        if not isinstance(model_id, str) or not model_id.strip():
+            continue
+        models.append({"id": model_id.strip(), "context_tokens": _context_tokens_for(item)})
+    models.sort(key=lambda model: model["id"])
+    return models
 
 
 def _invalid_response() -> AgentProviderError:
@@ -736,7 +1164,9 @@ class _Investigation:
     ) -> None:
         self.context = context
         self.settings = settings
-        self.deadline = deadline or time.monotonic() + settings.agent_timeout_seconds
+        self.deadline = deadline or time.monotonic() + settings.agent_timeout_seconds * max(
+            1, len(usable_ai_providers(settings))
+        )
         self.findings: list[str] = []
         self.messages: list[dict[str, Any]] = [
             {"role": "system", "content": _SYSTEM_PROMPT},
@@ -799,9 +1229,21 @@ class _Investigation:
         raise AgentProviderError(NARRATIVE_FAILED, "step budget exhausted")
 
 
+def probe_provider(settings: Settings) -> None:
+    """Make one tiny request to check the AI providers before an investigation."""
+    if not has_usable_ai_provider(settings):
+        raise AgentProviderError(NARRATIVE_UNAVAILABLE, "api_key_not_configured")
+    _post_chat_completion(
+        settings,
+        [{"role": "user", "content": "Reply with OK."}],
+        use_tools=False,
+        max_tokens=1,
+    )
+
+
 def investigate(context: AgentContext, settings: Settings) -> AgentOutcome:
     """Run the supplementary investigation. Never raises to the caller."""
-    if not settings.agent_enabled or settings.agent_api_key is None:
+    if not settings.agent_enabled or not has_usable_ai_provider(settings):
         return AgentOutcome(None, NARRATIVE_DISABLED, "no AI agent configured")
     run = _Investigation(context, settings)
     try:

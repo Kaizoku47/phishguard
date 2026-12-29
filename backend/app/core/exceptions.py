@@ -42,3 +42,16 @@ class ParsingNotCompleteError(PhishGuardError):
 
 class AnalysisNotPerformedError(PhishGuardError):
     """The report was requested before deterministic analysis ran."""
+
+
+class InvestigationFailedError(PhishGuardError):
+    """One of the two scoring engines failed, so the investigation failed."""
+
+
+class InvestigationBlockedError(PhishGuardError):
+    """A needed check failed before the investigation started."""
+
+    def __init__(self, provider: str, reason: str) -> None:
+        self.provider = provider
+        self.reason = reason
+        super().__init__(f"{provider}:{reason}")

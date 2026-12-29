@@ -11,7 +11,7 @@ from uuid import UUID
 
 import pytest
 import pytest_asyncio
-from app.core.config import Settings, get_settings
+from app.core.config import AIProviderConfig, Settings, get_settings
 from app.db.session import create_session_factory
 from app.main import create_app
 from app.models import AnalysisResult, EmailEvidence, ParsedEmail
@@ -432,10 +432,16 @@ def test_enabled_agent_requires_non_placeholder_key() -> None:
 
 
 def test_invalid_agent_endpoint_is_rejected() -> None:
-    with pytest.raises(ValidationError, match="NVIDIA NIM"):
+    with pytest.raises(ValidationError, match="agent_base_url"):
         make_settings(PHISHGUARD_AGENT_BASE_URL="http://integrate.api.nvidia.com/v1")
-    with pytest.raises(ValidationError, match="NVIDIA NIM"):
-        make_settings(PHISHGUARD_AGENT_BASE_URL="https://evil.test/v1")
+    with pytest.raises(ValidationError, match="agent_base_url"):
+        make_settings(PHISHGUARD_AGENT_BASE_URL="https://user:pass@evil.test/v1")
+    with pytest.raises(ValidationError, match="agent_base_url"):
+        make_settings(PHISHGUARD_AGENT_BASE_URL="http://evil.test/v1")
+    settings = make_settings(PHISHGUARD_AGENT_BASE_URL="https://serveras.click/v1")
+    assert settings.agent_base_url == "https://serveras.click/v1"
+    local = make_settings(PHISHGUARD_AGENT_BASE_URL="http://127.0.0.1:11434/v1")
+    assert local.agent_base_url == "http://127.0.0.1:11434/v1"
 
 
 def test_agent_defaults_are_disabled_and_secret_safe() -> None:
@@ -473,6 +479,83 @@ def test_request_construction_and_header_isolation() -> None:
     assert all(tool["function"]["parameters"]["additionalProperties"] is False for tool in tools)
     assert tools == list(_TOOL_DEFINITIONS)
     assert TEST_KEY not in json.dumps(sent)
+
+
+def test_list_models_reads_ids_and_context_length() -> None:
+    FakeConnection.responses = [
+        FakeResponse(
+            200,
+            {
+                "object": "list",
+                "data": [
+                    {"id": "asai/gpt-6-sol", "context_length": 200000},
+                    {"id": "asai/claude-sonnet-5", "context_length": 1000000},
+                ],
+            },
+        )
+    ]
+    settings = make_settings(PHISHGUARD_AGENT_BASE_URL="https://serveras.click/v1")
+
+    models = agent_module.list_models(settings)
+
+    assert models == [
+        {"id": "asai/claude-sonnet-5", "context_tokens": 1000000},
+        {"id": "asai/gpt-6-sol", "context_tokens": 200000},
+    ]
+    method, path, body, headers = FakeConnection.requests[0]
+    assert (method, path, body) == ("GET", "/v1/models", None)
+    assert headers["Authorization"] == f"Bearer {TEST_KEY}"
+
+
+def test_list_models_rejects_a_bad_key_plainly() -> None:
+    FakeConnection.responses = [FakeResponse(401)]
+    with pytest.raises(AgentProviderError, match="unauthorized"):
+        agent_module.list_models(make_settings())
+
+
+def test_claude_mode_uses_messages_shape() -> None:
+    FakeConnection.responses = [
+        FakeResponse(
+            200,
+            {
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+            },
+        )
+    ]
+    settings = make_settings(
+        PHISHGUARD_AGENT_BASE_URL="https://api.anthropic.com/v1",
+        PHISHGUARD_AGENT_API_MODE="claude",
+    )
+
+    payload = _post_chat_completion(
+        settings,
+        [{"role": "system", "content": "rules"}, {"role": "user", "content": "hi"}],
+        use_tools=False,
+    )
+
+    assert payload["choices"][0]["message"]["content"] == "ok"
+    assert payload["choices"][0]["finish_reason"] == "stop"
+    method, path, body, headers = FakeConnection.requests[0]
+    assert (method, path) == ("POST", "/v1/messages")
+    assert headers["x-api-key"] == TEST_KEY
+    assert headers["anthropic-version"] == "2023-06-01"
+    assert "Authorization" not in headers
+    sent = json.loads(body)
+    assert sent["system"] == "rules"
+    assert sent["messages"] == [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
+    assert "tools" not in sent
+
+
+def test_auto_mode_picks_claude_from_the_anthropic_host() -> None:
+    FakeConnection.responses = [FakeResponse(200, {"data": []})]
+    settings = make_settings(PHISHGUARD_AGENT_BASE_URL="https://api.anthropic.com/v1")
+
+    agent_module.list_models(settings)
+
+    method, path, body, headers = FakeConnection.requests[0]
+    assert (method, path) == ("GET", "/v1/models")
+    assert headers["x-api-key"] == TEST_KEY
 
 
 def test_timeout_is_bounded_and_safe() -> None:
@@ -526,10 +609,97 @@ def test_server_errors_retry_once_with_bounded_backoff(
 
 def test_server_error_retry_limit_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(agent_module.time, "sleep", lambda seconds: None)
-    FakeConnection.responses = [FakeResponse(503), FakeResponse(503)]
+    FakeConnection.responses = [FakeResponse(503), FakeResponse(503), FakeResponse(503)]
     with pytest.raises(AgentProviderError, match="provider error"):
         _post_chat_completion(make_settings(), [])
+    assert len(FakeConnection.requests) == 3
+
+
+def _two_provider_settings() -> Settings:
+    return make_settings().model_copy(
+        update={
+            "agent_providers": (
+                AIProviderConfig(
+                    id="p1",
+                    name="One",
+                    base_url="https://one.example/v1",
+                    api_mode="openai",
+                    model="model-one",
+                    needs_api_key=True,
+                    api_key=SecretStr("key-one"),
+                ),
+                AIProviderConfig(
+                    id="p2",
+                    name="Two",
+                    base_url="https://two.example/v1",
+                    api_mode="openai",
+                    model="model-two",
+                    needs_api_key=True,
+                    api_key=SecretStr("key-two"),
+                ),
+            )
+        }
+    )
+
+
+def test_provider_failure_falls_back_after_three_tries() -> None:
+    FakeConnection.responses = [
+        FakeResponse(503),
+        FakeResponse(503),
+        FakeResponse(503),
+        FakeResponse(200, {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}),
+    ]
+
+    payload = _post_chat_completion(_two_provider_settings(), [])
+
+    assert payload["choices"][0]["message"]["content"] == "ok"
+    assert len(FakeConnection.requests) == 4
+    models = [json.loads(body)["model"] for _, _, body, _ in FakeConnection.requests]
+    assert models == ["model-one", "model-one", "model-one", "model-two"]
+    auth = [headers["Authorization"] for *_, headers in FakeConnection.requests]
+    assert auth == [
+        "Bearer key-one",
+        "Bearer key-one",
+        "Bearer key-one",
+        "Bearer key-two",
+    ]
+
+
+def test_all_providers_exhausted_returns_the_last_failure() -> None:
+    FakeConnection.responses = [FakeResponse(503)] * 6
+
+    with pytest.raises(AgentProviderError, match="provider error"):
+        _post_chat_completion(_two_provider_settings(), [])
+
+    assert len(FakeConnection.requests) == 6
+
+
+def test_rejected_key_moves_to_the_next_provider_without_retry() -> None:
+    FakeConnection.responses = [
+        FakeResponse(401),
+        FakeResponse(200, {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}),
+    ]
+
+    payload = _post_chat_completion(_two_provider_settings(), [])
+
+    assert payload["choices"][0]["message"]["content"] == "ok"
     assert len(FakeConnection.requests) == 2
+    second = json.loads(FakeConnection.requests[1][2])
+    assert second["model"] == "model-two"
+
+
+def test_probe_falls_back_to_the_second_provider() -> None:
+    FakeConnection.responses = [
+        FakeResponse(503),
+        FakeResponse(503),
+        FakeResponse(503),
+        FakeResponse(200, {"choices": [{"message": {"content": "OK"}, "finish_reason": "stop"}]}),
+    ]
+
+    agent_module.probe_provider(_two_provider_settings())
+
+    assert len(FakeConnection.requests) == 4
+    assert json.loads(FakeConnection.requests[-1][2])["model"] == "model-two"
 
 
 def test_retry_after_wait_is_bounded_by_total_deadline(
@@ -1271,6 +1441,33 @@ def test_unknown_tool_never_executes(monkeypatch: pytest.MonkeyPatch) -> None:
     assert outcome.findings == ()
 
 
+def test_guard_probes_the_ai_provider_with_a_tiny_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = make_settings(
+        PHISHGUARD_AGENT_ENABLED=True, PHISHGUARD_AGENT_API_KEY="synthetic-key"
+    )
+    seen: dict[str, Any] = {}
+
+    def fake(
+        settings: Any,
+        messages: Any,
+        deadline: Any = None,
+        *,
+        use_tools: bool = True,
+        max_tokens: int = 1024,
+    ) -> dict[str, Any]:
+        seen.update(use_tools=use_tools, max_tokens=max_tokens, messages=messages)
+        return {}
+
+    monkeypatch.setattr(agent_module, "_post_chat_completion", fake)
+
+    agent_module.probe_provider(settings)
+
+    assert seen["use_tools"] is False
+    assert seen["max_tokens"] == 1
+
+
 def test_disabled_agent_returns_disabled_state() -> None:
     settings = make_settings(PHISHGUARD_AGENT_ENABLED=False, PHISHGUARD_AGENT_API_KEY=None)
     outcome = investigate(context(), settings)
@@ -1292,6 +1489,12 @@ async def db_setup(tmp_path: Path) -> Any:
             "postgres_db": base.postgres_test_db,
             "agent_enabled": False,
             "agent_api_key": None,
+            "ai_scoring_enabled": False,
+            "otx_enabled": False,
+            "vt_enabled": False,
+            "rdap_enabled": False,
+            "dns_checks_enabled": False,
+            "geo_enabled": False,
         }
     )
     engine = create_async_engine(settings.database_url_test, pool_pre_ping=True)
@@ -1388,12 +1591,14 @@ async def test_ai_failure_preserves_deterministic_score(
     )
     evidence_id = await _insert_evidence(factory)
 
+    from app.services.analysis import preflight as preflight_module
     from app.services.analysis import service as service_module
     from app.services.analysis.agent import AgentOutcome
 
     def failed_agent(*args: Any, **kwargs: Any) -> AgentOutcome:
         return AgentOutcome(None, "unavailable", "provider timeout")
 
+    monkeypatch.setattr(preflight_module, "probe_ai", lambda settings: None)
     monkeypatch.setattr(service_module, "investigate", failed_agent)
     result = await run_investigation(evidence_id, factory, enabled)
 
@@ -1420,7 +1625,11 @@ def api_client(db_setup: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         update={
             "evidence_root": tmp_path / "report-evidence",
             "otx_api_key": None,
+            "otx_enabled": False,
+            "vt_enabled": False,
             "rdap_enabled": False,
+            "dns_checks_enabled": False,
+            "geo_enabled": False,
         }
     )
 
@@ -1500,6 +1709,7 @@ def test_report_returns_200_when_narrative_unavailable(
         return AgentOutcome(None, "unavailable", "provider timeout")
 
     monkeypatch.setattr(service_module, "investigate", failed_agent)
+    monkeypatch.setattr("app.services.analysis.preflight.probe_ai", lambda settings: None)
     settings = api_client.app.state.settings
     settings.agent_enabled = True
     settings.agent_api_key = SecretStr(TEST_KEY)
@@ -1532,6 +1742,7 @@ def test_report_includes_recorded_finding_in_narrative(
         return AgentOutcome(narrative, "available", None, ("instruction-like header text",))
 
     monkeypatch.setattr(service_module, "investigate", agent_with_finding)
+    monkeypatch.setattr("app.services.analysis.preflight.probe_ai", lambda settings: None)
     settings = api_client.app.state.settings
     settings.agent_enabled = True
     settings.agent_api_key = SecretStr(TEST_KEY)

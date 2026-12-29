@@ -11,6 +11,7 @@ Provider responses are untrusted data. They never affect deterministic scoring.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import ipaddress
 import json
@@ -21,6 +22,7 @@ import ssl
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -32,6 +34,13 @@ from urllib.parse import quote, unquote, urlencode, urlparse, urlsplit
 from pydantic import SecretStr
 
 from app.core.config import Settings
+from app.services.analysis.progress import (
+    STAGE_INTELLIGENCE_DNS,
+    STAGE_INTELLIGENCE_FILES,
+    STAGE_INTELLIGENCE_GEO,
+    STAGE_INTELLIGENCE_REGISTRATION,
+    STAGE_INTELLIGENCE_REPUTATION,
+)
 from app.services.analysis.signals import registrable_domain
 
 PROVIDER_ID = "otx"
@@ -47,6 +56,21 @@ OTX_ENDPOINTS = {
     "hash": "/api/v1/indicators/file/{indicator}/general",
     "url": "/api/v1/indicators/url/{indicator}/general",
 }
+
+# VirusTotal is a second digest provider, never a file provider: the request path
+# carries a SHA-256 and nothing else. The API documents 4 requests/minute on the
+# public tier, so lookups are paced to that rate and capped per message.
+VT_PROVIDER_ID = "virustotal"
+VT_HOST = "www.virustotal.com"
+VT_PORT = 443
+VT_API_HEADER = "x-apikey"
+VT_HASH_PATH = "/api/v3/files/{indicator}"
+# URL report read only: GET an existing report. No URL submission path exists.
+VT_URL_PATH = "/api/v3/urls/{indicator}"
+VT_MAX_LOOKUPS = 2
+# The documented public-tier limit is four requests per minute; the settings
+# default matches this and can only be raised toward the documented ceiling.
+VT_MIN_INTERVAL_SECONDS = 15.0
 
 # RDAP: public registration data, no API key. The IANA bootstrap file is the
 # only fixed host; every other host is taken from that file, never from message
@@ -120,6 +144,10 @@ _CACHE: OrderedDict[tuple[str, str, str], tuple[float, dict[str, Any]]] = Ordere
 _CACHE_LOCK = threading.Lock()
 _PACING_LOCK = threading.Lock()
 _LAST_REQUEST_MONOTONIC: float | None = None
+# VirusTotal has its own quota and its own clock. Sharing the OTX pacer would
+# let an OTX burst consume the digest budget and vice versa.
+_VT_PACING_LOCK = threading.Lock()
+_VT_LAST_REQUEST_MONOTONIC: float | None = None
 _DNS_EXECUTOR: ThreadPoolExecutor | None = None
 _DNS_LOCK = threading.Lock()
 
@@ -138,6 +166,7 @@ class IntelligenceResult:
 
     domains: dict[str, dict[str, Any]] = field(default_factory=dict)
     hashes: dict[str, dict[str, Any]] = field(default_factory=dict)
+    vt_hashes: dict[str, dict[str, Any]] = field(default_factory=dict)
     urls: dict[str, dict[str, Any]] = field(default_factory=dict)
     registrations: dict[str, dict[str, Any]] = field(default_factory=dict)
     dns: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -148,6 +177,7 @@ class IntelligenceResult:
         return {
             "domains": deepcopy(self.domains),
             "hashes": deepcopy(self.hashes),
+            "vt_hashes": deepcopy(self.vt_hashes),
             "urls": deepcopy(self.urls),
             "registrations": deepcopy(self.registrations),
             "dns": deepcopy(self.dns),
@@ -277,6 +307,24 @@ def _wait_for_pace() -> None:
         _LAST_REQUEST_MONOTONIC = time.monotonic()
 
 
+def _wait_for_vt_pace(settings: Settings) -> None:
+    """Pace VirusTotal lookups to the operator's configured interval.
+
+    The public tier allows four requests per minute, so the default interval is
+    fifteen seconds. Pacing is process-local: it protects the quota of one
+    running API process, and makes no claim about other clients on the key.
+    """
+    global _VT_LAST_REQUEST_MONOTONIC
+    interval = getattr(settings, "vt_min_interval_seconds", VT_MIN_INTERVAL_SECONDS)
+    with _VT_PACING_LOCK:
+        now = time.monotonic()
+        if _VT_LAST_REQUEST_MONOTONIC is not None:
+            remaining = interval - (now - _VT_LAST_REQUEST_MONOTONIC)
+            if remaining > 0:
+                time.sleep(remaining)
+        _VT_LAST_REQUEST_MONOTONIC = time.monotonic()
+
+
 def _retry_after_seconds(value: str | None, now: datetime | None = None) -> object:
     """Return a bounded delay, ``None`` for absent, or ``_RETRY_INVALID``."""
     if not value or not value.strip():
@@ -316,6 +364,7 @@ def _build_request(
     host: str = OTX_HOST,
     extra_headers: tuple[tuple[str, str], ...] = (),
     accept: str = "application/json",
+    auth_header: str = OTX_API_HEADER,
 ) -> bytes:
     key = api_key.get_secret_value() if api_key is not None else ""
     if key:
@@ -323,7 +372,7 @@ def _build_request(
         _validate_api_key(key)
     lines = [f"GET {path} HTTP/1.1", f"Host: {host}"]
     if key:
-        lines.append(f"{OTX_API_HEADER}: {key}")
+        lines.append(f"{auth_header}: {key}")
     for name, value in extra_headers:
         lines.append(f"{name}: {value}")
     lines.extend(
@@ -527,6 +576,7 @@ def _pinned_https_get(
     host: str = OTX_HOST,
     port: int = OTX_PORT,
     accept: str = "application/json",
+    auth_header: str = OTX_API_HEADER,
 ) -> bytes:
     """Make one request over a socket pinned to a previously validated IP."""
     family, address = pinned
@@ -550,7 +600,9 @@ def _pinned_https_get(
         raise IntelligenceUnavailableError("tls_failure") from None
 
     try:
-        connection.sendall(_build_request(path, api_key, host=host, accept=accept))
+        connection.sendall(
+            _build_request(path, api_key, host=host, accept=accept, auth_header=auth_header)
+        )
         raw = _read_capped(connection, settings.intel_max_response_bytes, deadline)
     except TimeoutError:
         raise IntelligenceUnavailableError("provider_timeout") from None
@@ -564,11 +616,24 @@ def _pinned_https_get(
     return raw
 
 
-def _request_json(path: str, api_key: SecretStr | None, settings: Settings) -> dict[str, Any]:
-    pinned = _validate_dns(OTX_HOST, settings)
+def _request_json(
+    path: str,
+    api_key: SecretStr | None,
+    settings: Settings,
+    *,
+    host: str = OTX_HOST,
+    auth_header: str = OTX_API_HEADER,
+    pace: Callable[[], None] | None = None,
+    extract: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    # Resolved here rather than as a default argument: the OTX extractor is
+    # defined below this function, so a def-time default would not exist yet.
+    extractor = extract or _extract_minimal_fields
+    pinned = _validate_dns(host, settings)
+    wait = pace or _wait_for_pace
     for attempt in range(2):
-        _wait_for_pace()
-        raw = _pinned_https_get(path, api_key, settings, pinned)
+        wait()
+        raw = _pinned_https_get(path, api_key, settings, pinned, host=host, auth_header=auth_header)
         status, headers, body = _parse_http_response(raw, settings.intel_max_response_bytes)
 
         if 300 <= status < 400:
@@ -584,6 +649,10 @@ def _request_json(path: str, api_key: SecretStr | None, settings: Settings) -> d
             raise IntelligenceUnavailableError("provider_rate_limited")
         if status in (401, 403):
             raise IntelligenceUnavailableError("unauthorized")
+        # A provider that answers "I have no record" is giving an answer, not
+        # failing. The caller decides whether absence is informative.
+        if status == 404:
+            raise IntelligenceUnavailableError("not_found")
         if status >= 500:
             raise IntelligenceUnavailableError("provider_server_error")
         if status != 200:
@@ -595,7 +664,7 @@ def _request_json(path: str, api_key: SecretStr | None, settings: Settings) -> d
             raise IntelligenceUnavailableError("malformed_response") from None
         if not isinstance(payload, dict):
             raise IntelligenceUnavailableError("malformed_response")
-        return _extract_minimal_fields(payload)
+        return extractor(payload)
     raise IntelligenceUnavailableError("provider_rate_limited")  # pragma: no cover
 
 
@@ -652,8 +721,67 @@ def _extract_minimal_fields(payload: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def _cache_key(operation: str, indicator: str) -> tuple[str, str, str]:
-    return (PROVIDER_ID, operation, indicator)
+def _extract_vt_fields(payload: dict[str, Any]) -> dict[str, Any]:
+    """Extract only typed counts and dates from a VirusTotal file report.
+
+    The response shape is ``{"data": {"attributes": {...}}}``. Only the fields
+    the report can explain are kept: engine counts, first submission, submit
+    count and the suggested family label. Nothing here is a verdict, and a
+    response without ``data.attributes`` is treated as malformed rather than
+    being read as "clean".
+    """
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise IntelligenceUnavailableError("malformed_response")
+    attributes = data.get("attributes")
+    if not isinstance(attributes, dict):
+        raise IntelligenceUnavailableError("malformed_response")
+
+    result: dict[str, Any] = {"provider": VT_PROVIDER_ID, "found": True}
+
+    stats = attributes.get("last_analysis_stats")
+    if isinstance(stats, dict):
+        counts: dict[str, int] = {}
+        for name in ("malicious", "suspicious", "harmless", "undetected"):
+            value = stats.get(name)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise IntelligenceUnavailableError("malformed_response")
+            counts[name] = value
+        if counts:
+            result.update(counts)
+            result["engines_total"] = sum(counts.values())
+
+    submitted = attributes.get("first_submission_date")
+    if isinstance(submitted, int) and not isinstance(submitted, bool) and submitted > 0:
+        # A Unix timestamp is the documented shape; anything outside the range
+        # datetime accepts is malformed, not a date to guess at.
+        try:
+            moment = datetime.fromtimestamp(submitted, tz=UTC)
+        except (OverflowError, OSError, ValueError):
+            raise IntelligenceUnavailableError("malformed_response") from None
+        result["first_submission_at"] = moment.isoformat().replace("+00:00", "Z")
+
+    times = attributes.get("times_submitted")
+    if isinstance(times, int) and not isinstance(times, bool) and times >= 0:
+        result["times_submitted"] = times
+
+    reputation = attributes.get("reputation")
+    if isinstance(reputation, int) and not isinstance(reputation, bool):
+        result["reputation"] = reputation
+
+    classification = attributes.get("popular_threat_classification")
+    if isinstance(classification, dict):
+        label = classification.get("suggested_threat_label")
+        if isinstance(label, str) and label.strip():
+            result["suggested_threat_label"] = label.strip()[:80]
+
+    return result
+
+
+def _cache_key(operation: str, indicator: str, provider: str = PROVIDER_ID) -> tuple[str, str, str]:
+    return (provider, operation, indicator)
 
 
 def _purge_expired(now: float) -> None:
@@ -690,6 +818,9 @@ def _cache_put(key: tuple[str, str, str], value: dict[str, Any]) -> None:
 
 
 def _lookup(operation: str, indicator: str, settings: Settings) -> dict[str, Any]:
+    # The switch stops new OTX requests without deleting the stored key.
+    if not getattr(settings, "otx_enabled", True):
+        raise IntelligenceUnavailableError("provider_disabled")
     # An unconfigured provider must report as unconfigured even when a cached
     # result exists, otherwise removing the key silently keeps serving provider
     # data that can no longer be refreshed or justified.
@@ -716,6 +847,159 @@ def lookup_domain(domain: str, settings: Settings) -> dict[str, Any]:
 def lookup_hash(sha256: str, settings: Settings) -> dict[str, Any]:
     """Look up one normalized SHA-256 indicator through the shared guard."""
     return _lookup("hash", _normalize_hash(sha256), settings)
+
+
+def lookup_url(url: str, settings: Settings) -> dict[str, Any]:
+    """Look up one URL indicator at OTX without ever visiting the URL."""
+    return _lookup("url", _normalize_url(url), settings)
+
+
+def lookup_vt_hash(digest: str, settings: Settings) -> dict[str, Any]:
+    """Ask VirusTotal about one SHA-256 digest, never about a file.
+
+    The request path carries the digest and the request body is empty: no
+    attachment byte is sent, and the response is only ever counts and dates.
+    A 404 means the provider has no record of this digest, which is a normal
+    answer and is cached like any other; it is never read as "clean".
+    """
+    api_key = settings.vt_api_key
+    if api_key is None:
+        raise IntelligenceUnavailableError("api_key_not_configured")
+
+    indicator = _normalize_hash(digest)
+    key = _cache_key("hash", indicator, provider=VT_PROVIDER_ID)
+    cached = _cache_get(key)
+    if cached is not None:
+        return cached
+
+    path = VT_HASH_PATH.format(indicator=quote(indicator, safe=""))
+    try:
+        value = _request_json(
+            path,
+            api_key,
+            settings,
+            host=VT_HOST,
+            auth_header=VT_API_HEADER,
+            pace=lambda: _wait_for_vt_pace(settings),
+            extract=_extract_vt_fields,
+        )
+    except IntelligenceUnavailableError as exc:
+        if exc.reason != "not_found":
+            raise
+        # Absence is an answer: the provider holds no record of this digest.
+        value = {"provider": VT_PROVIDER_ID, "found": False}
+    _cache_put(key, value)
+    return value
+
+
+def _vt_url_id(url: str) -> str:
+    """VirusTotal URL identifier: URL-safe base64 of the URL, padding removed."""
+    return base64.urlsafe_b64encode(url.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def lookup_vt_url(url: str, settings: Settings) -> dict[str, Any]:
+    """Read an existing VirusTotal URL report, never submit the URL.
+
+    The path carries a base64 identifier, the key travels in a header and the
+    request body is empty. A 404 is an answer ("no record"), cached like any
+    other, and is never read as clean. POST /api/v3/urls is deliberately absent:
+    it would make the provider visit the URL and publish it to the community.
+    """
+    api_key = settings.vt_api_key
+    if api_key is None:
+        raise IntelligenceUnavailableError("api_key_not_configured")
+
+    plain = unquote(_normalize_url(url))
+    key = _cache_key("vt_url", plain, provider=VT_PROVIDER_ID)
+    cached = _cache_get(key)
+    if cached is not None:
+        return cached
+
+    path = VT_URL_PATH.format(indicator=quote(_vt_url_id(plain), safe=""))
+    try:
+        value = _request_json(
+            path,
+            api_key,
+            settings,
+            host=VT_HOST,
+            auth_header=VT_API_HEADER,
+            pace=lambda: _wait_for_vt_pace(settings),
+            extract=_extract_vt_fields,
+        )
+    except IntelligenceUnavailableError as exc:
+        if exc.reason != "not_found":
+            raise
+        value = {"provider": VT_PROVIDER_ID, "found": False}
+    _cache_put(key, value)
+    return value
+
+
+# Fixed probes used only to check a key the operator pastes into Settings. The
+# OTX probe is its public example domain; the VirusTotal probe is a syntactically
+# valid digest that no real file uses, so no lookup reveals anything about the
+# operator's mail. The path still carries a digest only, never a file.
+OTX_VERIFY_PATH = "/api/v1/indicators/domain/example.com/general"
+VT_VERIFY_DIGEST = "0" * 64
+
+
+def _verify_key(
+    path: str,
+    api_key: SecretStr,
+    settings: Settings,
+    *,
+    host: str,
+    auth_header: str,
+    allow_not_found: bool,
+) -> None:
+    """Check one provider key with a single bounded request.
+
+    Raises ``IntelligenceUnavailableError`` with ``unauthorized`` when the
+    provider refuses the key, and another reason when the check itself could
+    not complete. A 401/403 is the only answer that means the key is wrong.
+    """
+    _validate_api_key(api_key.get_secret_value())
+    pinned = _validate_dns(host, settings)
+    raw = _pinned_https_get(path, api_key, settings, pinned, host=host, auth_header=auth_header)
+    status, _, _ = _parse_http_response(raw, settings.intel_max_response_bytes)
+    if status in (401, 403):
+        raise IntelligenceUnavailableError("unauthorized")
+    if 300 <= status < 400:
+        raise IntelligenceUnavailableError("redirect_refused")
+    if status == 429:
+        raise IntelligenceUnavailableError("provider_rate_limited")
+    if status >= 500:
+        raise IntelligenceUnavailableError("provider_server_error")
+    if status == 200 or (allow_not_found and status == 404):
+        return
+    raise IntelligenceUnavailableError("provider_http_error")
+
+
+def verify_otx_key(api_key: SecretStr, settings: Settings) -> None:
+    """Check an OTX key against the provider before it is stored."""
+    _verify_key(
+        OTX_VERIFY_PATH,
+        api_key,
+        settings,
+        host=OTX_HOST,
+        auth_header=OTX_API_HEADER,
+        allow_not_found=False,
+    )
+
+
+def verify_vt_key(api_key: SecretStr, settings: Settings) -> None:
+    """Check a VirusTotal key against the provider before it is stored.
+
+    A 404 is accepted: VirusTotal has no record of the probe digest, which is
+    an answer from an authenticated request, not a failure.
+    """
+    _verify_key(
+        VT_HASH_PATH.format(indicator=VT_VERIFY_DIGEST),
+        api_key,
+        settings,
+        host=VT_HOST,
+        auth_header=VT_API_HEADER,
+        allow_not_found=True,
+    )
 
 
 def _normalize_url(value: str) -> str:
@@ -1173,14 +1457,31 @@ def _missing(target: str, reason: str) -> dict[str, str]:
     return {"target": target, "reason": reason[:64]}
 
 
-def collect_intelligence(parsed: Any, attachments: Any, settings: Settings) -> IntelligenceResult:
+def collect_intelligence(
+    parsed: Any,
+    attachments: Any,
+    settings: Settings,
+    on_stage: Callable[[str], None] | None = None,
+) -> IntelligenceResult:
     """Collect supplementary OTX data without changing deterministic scoring.
 
     Provider failures are recorded as missing intelligence and never raised to
     the caller. No URL from the message is fetched: normalized domains, URL
     indicators and attachment digests are sent to the fixed OTX endpoint, and
     no connection is ever made to a host taken from message content.
+
+    ``on_stage`` is an optional progress callback used by the UI. A callback
+    failure must never stop the investigation, so it is swallowed.
     """
+
+    def report_stage(stage: str) -> None:
+        if on_stage is None:
+            return
+        try:
+            on_stage(stage)
+        except Exception:
+            return
+
     result = IntelligenceResult()
 
     domains: list[str] = []
@@ -1221,40 +1522,70 @@ def collect_intelligence(parsed: Any, attachments: Any, settings: Settings) -> I
         urls.append(rebuilt)
         encoded_urls[rebuilt] = indicator
 
-    for operation, indicators, target_bucket, result_bucket in (
-        ("domain", dict.fromkeys(domains), "domains", result.domains),
-        ("hash", dict.fromkeys(hashes), "hashes", result.hashes),
-    ):
-        ordered = list(indicators)
-        for indicator in ordered[:MAX_LOOKUPS_PER_OPERATION]:
-            target = f"{PROVIDER_ID}:{target_bucket}:{indicator}"
+    # OTX has its own environment flag. Off skips every OTX lookup without a
+    # missing entry, like the other flags, so turning it off does not flood a
+    # report with "not checked" lines.
+    report_stage(STAGE_INTELLIGENCE_REPUTATION)
+    otx_enabled = getattr(settings, "otx_enabled", True)
+    if otx_enabled:
+        for operation, indicators, target_bucket, result_bucket in (
+            ("domain", dict.fromkeys(domains), "domains", result.domains),
+            ("hash", dict.fromkeys(hashes), "hashes", result.hashes),
+        ):
+            ordered = list(indicators)
+            for indicator in ordered[:MAX_LOOKUPS_PER_OPERATION]:
+                target = f"{PROVIDER_ID}:{target_bucket}:{indicator}"
+                try:
+                    value = _lookup(operation, indicator, settings)
+                except IntelligenceUnavailableError as exc:
+                    result.missing.append(_missing(target, exc.reason))
+                    continue
+                result_bucket[indicator] = value
+            for indicator in ordered[MAX_LOOKUPS_PER_OPERATION:]:
+                target = f"{PROVIDER_ID}:{target_bucket}:{indicator}"
+                result.missing.append(_missing(target, "lookup_limit_reached"))
+
+    # Digest reputation from a second provider. VirusTotal receives a SHA-256
+    # digest and nothing else: no file byte, no filename, no message content.
+    # Its own switch is deliberate, because a digest lookup tells a third party
+    # that this operator holds that exact file.
+    if getattr(settings, "vt_enabled", False):
+        report_stage(STAGE_INTELLIGENCE_FILES)
+        unique_hashes = list(dict.fromkeys(hashes))
+        for digest in unique_hashes[:VT_MAX_LOOKUPS]:
+            target = f"{VT_PROVIDER_ID}:hashes:{digest}"
             try:
-                value = _lookup(operation, indicator, settings)
+                value = lookup_vt_hash(digest, settings)
             except IntelligenceUnavailableError as exc:
                 result.missing.append(_missing(target, exc.reason))
                 continue
-            result_bucket[indicator] = value
-        for indicator in ordered[MAX_LOOKUPS_PER_OPERATION:]:
-            target = f"{PROVIDER_ID}:{target_bucket}:{indicator}"
-            result.missing.append(_missing(target, "lookup_limit_reached"))
+            result.vt_hashes[digest] = value
+        for digest in unique_hashes[VT_MAX_LOOKUPS:]:
+            result.missing.append(
+                _missing(f"{VT_PROVIDER_ID}:hashes:{digest}", "lookup_limit_reached")
+            )
 
     # URL lookups use the same shared guard; the URL itself is never visited.
-    for plain in urls[:MAX_LOOKUPS_PER_OPERATION]:
-        target = f"{PROVIDER_ID}:urls:{plain}"
-        try:
-            value = _lookup("url", encoded_urls[plain], settings)
-        except IntelligenceUnavailableError as exc:
-            result.missing.append(_missing(target, exc.reason))
-            continue
-        result.urls[plain] = value
-    for plain in urls[MAX_LOOKUPS_PER_OPERATION:]:
-        result.missing.append(_missing(f"{PROVIDER_ID}:urls:{plain}", "lookup_limit_reached"))
+    if otx_enabled:
+        if urls:
+            report_stage(STAGE_INTELLIGENCE_REPUTATION)
+        for plain in urls[:MAX_LOOKUPS_PER_OPERATION]:
+            target = f"{PROVIDER_ID}:urls:{plain}"
+            try:
+                value = _lookup("url", encoded_urls[plain], settings)
+            except IntelligenceUnavailableError as exc:
+                result.missing.append(_missing(target, exc.reason))
+                continue
+            result.urls[plain] = value
+        for plain in urls[MAX_LOOKUPS_PER_OPERATION:]:
+            result.missing.append(_missing(f"{PROVIDER_ID}:urls:{plain}", "lookup_limit_reached"))
 
     # Sender DNS: does the claimed domain publish a mail exchanger, and does its
     # primary mail host answer a reverse lookup? One bounded lookup, sender only,
     # and no signal reads it yet: a send-only domain legitimately has no MX, so
     # scoring it needs its own owner decision.
     if sender and getattr(settings, "dns_checks_enabled", True):
+        report_stage(STAGE_INTELLIGENCE_DNS)
         target = f"dns:mail_exchangers:{sender}"
         cache_key = _cache_key("dns", sender)
         cached = _cache_get(cache_key)
@@ -1276,6 +1607,7 @@ def collect_intelligence(parsed: Any, attachments: Any, settings: Settings) -> I
     # service that neither OTX nor the registry sees.
     address = result.dns.get(sender, {}).get("primary_address") if sender else None
     if sender and isinstance(address, str) and getattr(settings, "geo_enabled", True):
+        report_stage(STAGE_INTELLIGENCE_GEO)
         target = f"geo:mail_host:{sender}"
         cache_key = _cache_key("geo", address)
         cached = _cache_get(cache_key)
@@ -1293,6 +1625,8 @@ def collect_intelligence(parsed: Any, attachments: Any, settings: Settings) -> I
 
     if not getattr(settings, "rdap_enabled", True):
         return result
+
+    report_stage(STAGE_INTELLIGENCE_REGISTRATION)
 
     # Registration age via RDAP (no API key). The sender domain goes first: it
     # is the domain the message claims to come from.

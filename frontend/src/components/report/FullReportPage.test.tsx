@@ -181,6 +181,32 @@ describe('Phase 4.1 Full Investigation Report page', () => {
     expect(links[3].getAttribute('href')).toBe('#report-section-urls');
   });
 
+  it('highlights the nav link for the section nearest the top while scrolling', async () => {
+    const { container: root } = renderPage(loaded(bundleFixture()));
+    const nav = screen.getByRole('navigation', { name: 'Report sections' });
+    const links = Array.from(nav.querySelectorAll('a'));
+    const ids = links.map((link) => link.getAttribute('href')!.slice(1));
+    const container = root.querySelector('.report-page') as HTMLElement;
+    container.getBoundingClientRect = () => ({ top: 0 }) as DOMRect;
+    let scrollTop = 0;
+    Object.defineProperty(container, 'scrollTop', { get: () => scrollTop, configurable: true });
+    Object.defineProperty(container, 'clientHeight', { value: 600, configurable: true });
+    Object.defineProperty(container, 'scrollHeight', { value: 3000, configurable: true });
+    ids.forEach((id, index) => {
+      const el = document.getElementById(id)!;
+      el.getBoundingClientRect = () => ({ top: index * 400 - scrollTop }) as DOMRect;
+    });
+
+    scrollTop = 900;
+    fireEvent.scroll(container);
+    await waitFor(() => expect(links[2].getAttribute('aria-current')).toBe('location'));
+    expect(links[0].getAttribute('aria-current')).toBeNull();
+
+    scrollTop = 0;
+    fireEvent.scroll(container);
+    await waitFor(() => expect(links[0].getAttribute('aria-current')).toBe('location'));
+  });
+
   it('renders all nine report sections as implemented', () => {
     const { container } = renderPage(loaded(bundleFixture()));
 

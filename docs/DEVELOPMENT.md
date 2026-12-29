@@ -265,10 +265,12 @@ Notes for operators:
 - Polling is one cycle at a time. The cursor advances per message, so a restart
   or a transient failure never skips a message, and a digest check prevents a
   duplicate when the folder is re-scanned.
-- **A first connection starts at the newest message**, not at the oldest. On a
-  large mailbox, walking history first means hours of old mail before today's;
-  set `PHISHGUARD_MAILBOX_IMPORT_HISTORY=true` to backfill instead. Backfill is
-  paced by `PHISHGUARD_MAILBOX_MAX_PER_POLL` and safe to interrupt.
+- **A first connection backfills by default**, so the whole folder is collected
+  from the oldest message forward. Backfill is paced by
+  `PHISHGUARD_MAILBOX_MAX_PER_POLL` and safe to interrupt. Set
+  `PHISHGUARD_MAILBOX_IMPORT_HISTORY=false` to start at the newest message
+  instead, so a large mailbox does not spend hours crawling its own history
+  before reaching today's mail.
 - Folder names are sent as IMAP quoted strings, so `[Gmail]/All Mail` and other
   names containing spaces or brackets work.
 - The manual, end-to-end checklist lives in

@@ -18,9 +18,10 @@ from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlparse
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.services.ai_endpoint import normalize_base_url
 from app.services.email.limits import ParserLimits
 
 logger = logging.getLogger(__name__)
@@ -107,6 +108,21 @@ _SECRET_PLACEHOLDERS = frozenset(
     }
 )
 
+
+def _validate_provider_key(value: SecretStr | None, field: str) -> SecretStr | None:
+    """One rule for every provider key: no blank, no placeholder, no line break."""
+    if value is None:
+        return None
+    token = value.get_secret_value().strip()
+    if not token:
+        return None
+    if token in _SECRET_PLACEHOLDERS:
+        raise ValueError(f"{field} is still a placeholder value")
+    if "\r" in token or "\n" in token:
+        raise ValueError(f"{field} must not contain line breaks")
+    return SecretStr(token)
+
+
 # A configured authserv-id must be a plain DNS name. Wildcards, bare suffixes and
 # partial labels are refused so a typo cannot widen the trust boundary.
 _AUTHSERV_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
@@ -132,6 +148,30 @@ def _parse_authserv_ids(value: str) -> tuple[str, ...]:
         if candidate not in result:
             result.append(candidate)
     return tuple(result)
+
+
+class AIProviderConfig(BaseModel):
+    """One saved AI provider: its endpoint, wire shape and default model."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    id: str
+    name: str
+    base_url: str
+    api_mode: Literal["auto", "openai", "claude"] = "auto"
+    context_tokens: int | None = None
+    model: str
+    needs_api_key: bool = True
+    api_key: SecretStr | None = None
+
+
+def default_ai_name(provider: str, display_name: str, base_url: str) -> str:
+    """Name shown on the Settings page when the operator left it blank."""
+    if display_name.strip():
+        return display_name.strip()
+    if provider == "nvidia_nim":
+        return "NVIDIA NIM"
+    return urlparse(base_url).hostname or "AI provider"
 
 
 class Settings(BaseSettings):
@@ -218,6 +258,84 @@ class Settings(BaseSettings):
         validation_alias="PHISHGUARD_OTX_API_KEY",
         description="Optional OTX API key. Never logged or placed in a URL.",
     )
+    # Environment flag for OTX lookups. Off skips every OTX call without
+    # deleting the key. The Settings page does not change this flag.
+    otx_enabled: bool = Field(default=True, validation_alias="PHISHGUARD_OTX_ENABLED")
+    # VirusTotal receives one SHA-256 digest per attachment and never a file
+    # byte. Its own switch and key keep the digest-sharing decision separate
+    # from OTX, which sees the same digests today.
+    vt_api_key: SecretStr | None = Field(
+        default=None,
+        validation_alias="PHISHGUARD_VT_API_KEY",
+        description="Optional VirusTotal API key. Sent as a header, never in a URL.",
+    )
+    vt_enabled: bool = Field(default=False, validation_alias="PHISHGUARD_VT_ENABLED")
+    # Website scanner URL report. Read only: an existing report is fetched by
+    # URL identifier and the URL is never submitted. On by default; set false
+    # to stop telling VirusTotal which URL this operator is checking.
+    vt_url_enabled: bool = Field(default=True, validation_alias="PHISHGUARD_VT_URL_ENABLED")
+    # Website scanner page fetch (Option B). On by default; set false to stop
+    # the only path that opens a connection to a host the operator supplied.
+    # Every hop is validated to a public address and pinned; redirects are bounded.
+    website_fetch_enabled: bool = Field(
+        default=True, validation_alias="PHISHGUARD_WEBSITE_FETCH_ENABLED"
+    )
+    website_fetch_timeout_seconds: Annotated[int, Field(ge=1, le=30)] = Field(
+        default=10, validation_alias="PHISHGUARD_WEBSITE_FETCH_TIMEOUT_SECONDS"
+    )
+    website_fetch_max_bytes: Annotated[int, Field(ge=1024, le=4 * 1024 * 1024)] = Field(
+        default=1024 * 1024, validation_alias="PHISHGUARD_WEBSITE_FETCH_MAX_BYTES"
+    )
+    # External script and stylesheet resources. On by default. Each resource is
+    # fetched with the same public-address, pinned-address, TLS and bounded
+    # rules as the page, then read as text only. It is never executed.
+    website_resource_enabled: bool = Field(
+        default=True, validation_alias="PHISHGUARD_WEBSITE_RESOURCE_ENABLED"
+    )
+    website_resource_max_files: Annotated[int, Field(ge=1, le=40)] = Field(
+        default=10, validation_alias="PHISHGUARD_WEBSITE_RESOURCE_MAX_FILES"
+    )
+    website_resource_max_bytes: Annotated[int, Field(ge=1024, le=4 * 1024 * 1024)] = Field(
+        default=512 * 1024, validation_alias="PHISHGUARD_WEBSITE_RESOURCE_MAX_BYTES"
+    )
+    website_resource_timeout_seconds: Annotated[int, Field(ge=1, le=30)] = Field(
+        default=6, validation_alias="PHISHGUARD_WEBSITE_RESOURCE_TIMEOUT_SECONDS"
+    )
+    website_resource_total_timeout_seconds: Annotated[int, Field(ge=1, le=120)] = Field(
+        default=30, validation_alias="PHISHGUARD_WEBSITE_RESOURCE_TOTAL_TIMEOUT_SECONDS"
+    )
+    # Website image intelligence (Phase 2). Off stops all image downloads and
+    # OCR. Each image request uses the same public-address, pinned-address and
+    # bounded rules as the page fetch, with its own smaller limits.
+    website_image_enabled: bool = Field(
+        default=True, validation_alias="PHISHGUARD_WEBSITE_IMAGE_ENABLED"
+    )
+    website_image_max_images: Annotated[int, Field(ge=1, le=12)] = Field(
+        default=4, validation_alias="PHISHGUARD_WEBSITE_IMAGE_MAX_IMAGES"
+    )
+    website_image_max_bytes: Annotated[int, Field(ge=1024, le=8 * 1024 * 1024)] = Field(
+        default=2 * 1024 * 1024, validation_alias="PHISHGUARD_WEBSITE_IMAGE_MAX_BYTES"
+    )
+    website_image_timeout_seconds: Annotated[int, Field(ge=1, le=30)] = Field(
+        default=6, validation_alias="PHISHGUARD_WEBSITE_IMAGE_TIMEOUT_SECONDS"
+    )
+    website_image_ocr_timeout_seconds: Annotated[int, Field(ge=1, le=60)] = Field(
+        default=8, validation_alias="PHISHGUARD_WEBSITE_IMAGE_OCR_TIMEOUT_SECONDS"
+    )
+    website_image_total_timeout_seconds: Annotated[int, Field(ge=1, le=120)] = Field(
+        default=30, validation_alias="PHISHGUARD_WEBSITE_IMAGE_TOTAL_TIMEOUT_SECONDS"
+    )
+    # Optional operator-supplied local folder of reference logo images. Files
+    # are named by brand token (for example paypal.png or paypal_logo.png).
+    # No reference files are bundled and no URL is read from this folder.
+    website_visual_reference_dir: Path | None = Field(
+        default=None, validation_alias="PHISHGUARD_WEBSITE_VISUAL_REFERENCE_DIR"
+    )
+    # The public VirusTotal API allows 4 requests per minute, so a lower rate
+    # would simply trade latency for quota errors.
+    vt_min_interval_seconds: Annotated[float, Field(ge=1.0, le=120.0)] = Field(
+        default=15.0, validation_alias="PHISHGUARD_VT_MIN_INTERVAL_SECONDS"
+    )
     intel_timeout_seconds: Annotated[int, Field(ge=1, le=60)] = Field(
         default=10, validation_alias="PHISHGUARD_INTEL_TIMEOUT_SECONDS"
     )
@@ -240,20 +358,16 @@ class Settings(BaseSettings):
     @field_validator("otx_api_key")
     @classmethod
     def _validate_otx_api_key(cls, value: SecretStr | None) -> SecretStr | None:
-        if value is None:
-            return None
-        token = value.get_secret_value().strip()
-        if not token:
-            return None
-        if token in _SECRET_PLACEHOLDERS:
-            raise ValueError("otx_api_key is still a placeholder value")
-        if "\r" in token or "\n" in token:
-            raise ValueError("otx_api_key must not contain line breaks")
-        return SecretStr(token)
+        return _validate_provider_key(value, "otx_api_key")
 
-    # -- AI investigation agent (NVIDIA NIM) --------------------------------
+    @field_validator("vt_api_key")
+    @classmethod
+    def _validate_vt_api_key(cls, value: SecretStr | None) -> SecretStr | None:
+        return _validate_provider_key(value, "vt_api_key")
+
+    # -- AI investigation agent (provider configured in Settings or env) ----
     agent_enabled: bool = Field(default=False, validation_alias="PHISHGUARD_AGENT_ENABLED")
-    agent_provider: Literal["nvidia_nim"] = Field(
+    agent_provider: Literal["nvidia_nim", "custom"] = Field(
         default="nvidia_nim", validation_alias="PHISHGUARD_AGENT_PROVIDER"
     )
     agent_base_url: str = Field(
@@ -268,47 +382,54 @@ class Settings(BaseSettings):
         validation_alias="PHISHGUARD_AGENT_MODEL",
         min_length=1,
     )
+    # Wire shape for the endpoint: auto picks Anthropic for anthropic.com and
+    # OpenAI chat completions for everything else. claude means the native
+    # Anthropic Messages shape (``/messages``).
+    agent_api_mode: Literal["auto", "openai", "claude"] = Field(
+        default="auto", validation_alias="PHISHGUARD_AGENT_API_MODE"
+    )
+    agent_display_name: str = Field(default="", validation_alias="PHISHGUARD_AGENT_DISPLAY_NAME")
+    # Provider context window. Saved from the model list unless set explicitly.
+    agent_context_tokens: Annotated[int, Field(ge=1, le=100_000_000)] | None = Field(
+        default=None, validation_alias="PHISHGUARD_AGENT_CONTEXT_TOKENS"
+    )
+    agent_needs_api_key: bool = Field(
+        default=True, validation_alias="PHISHGUARD_AGENT_NEEDS_API_KEY"
+    )
     agent_max_steps: Annotated[int, Field(ge=1, le=20)] = Field(
         default=8, validation_alias="PHISHGUARD_AGENT_MAX_STEPS"
     )
     agent_timeout_seconds: Annotated[int, Field(ge=1, le=120)] = Field(
         default=30, validation_alias="PHISHGUARD_AGENT_TIMEOUT_SECONDS"
     )
+    # Ordered saved providers. Empty means the scalar fields above describe the
+    # one provider. Position 1 is active; the rest are tried in order on failure.
+    agent_providers: tuple[AIProviderConfig, ...] = Field(default_factory=tuple)
+
+    # AI scoring engine (table in app.services.analysis.ai_score). On by
+    # default: the investigation needs both engines, and an AI failure fails the
+    # investigation. The switch remains only as an explicit opt-out for local
+    # development and tests. It reuses the NIM provider settings above; a
+    # missing key makes every investigation fail rather than silently skipping
+    # the AI engine.
+    ai_scoring_enabled: bool = Field(default=True, validation_alias="PHISHGUARD_AI_SCORING_ENABLED")
 
     @field_validator("agent_base_url")
     @classmethod
     def _validate_agent_base_url(cls, value: str) -> str:
-        parsed = urlparse(value)
-        if (
-            parsed.scheme != "https"
-            or parsed.hostname != "integrate.api.nvidia.com"
-            or parsed.path.rstrip("/") != "/v1"
-            or parsed.port not in (None, 443)
-            or parsed.username
-            or parsed.password
-            or parsed.query
-            or parsed.fragment
-        ):
-            raise ValueError("agent_base_url must be the NVIDIA NIM HTTPS v1 endpoint")
-        return value
+        try:
+            return normalize_base_url(value)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from None
 
     @field_validator("agent_api_key")
     @classmethod
     def _validate_agent_api_key(cls, value: SecretStr | None) -> SecretStr | None:
-        if value is None:
-            return None
-        token = value.get_secret_value().strip()
-        if not token:
-            return None
-        if token in _SECRET_PLACEHOLDERS:
-            raise ValueError("agent_api_key is still a placeholder value")
-        if "\r" in token or "\n" in token:
-            raise ValueError("agent_api_key must not contain line breaks")
-        return SecretStr(token)
+        return _validate_provider_key(value, "agent_api_key")
 
     @model_validator(mode="after")
     def _agent_requires_a_key(self) -> Settings:
-        if self.agent_enabled and self.agent_api_key is None:
+        if self.agent_enabled and self.agent_needs_api_key and self.agent_api_key is None:
             raise ValueError("agent_api_key is required when the agent is enabled")
         return self
 
@@ -345,12 +466,13 @@ class Settings(BaseSettings):
     mailbox_max_per_poll: Annotated[int, Field(ge=1, le=100)] = Field(
         default=10, validation_alias="PHISHGUARD_MAILBOX_MAX_PER_POLL"
     )
-    # A first connection starts at the newest message, so a large mailbox does
+    # A first connection backfills: ingestion starts at the oldest message and
+    # walks forward, paced by mailbox_max_per_poll. Digest dedupe keeps it safe
+    # to interrupt, and the mailbox is only read, never changed.
+    # Set false to start at the newest message instead, so a large mailbox does
     # not spend hours crawling its own history before reaching today's mail.
-    # Set true to backfill: ingestion then starts at the oldest message, paced by
-    # mailbox_max_per_poll, and digest dedupe keeps it safe to interrupt.
     mailbox_import_history: bool = Field(
-        default=False, validation_alias="PHISHGUARD_MAILBOX_IMPORT_HISTORY"
+        default=True, validation_alias="PHISHGUARD_MAILBOX_IMPORT_HISTORY"
     )
     mailbox_timeout_seconds: Annotated[int, Field(ge=1, le=120)] = Field(
         default=20, validation_alias="PHISHGUARD_MAILBOX_TIMEOUT_SECONDS"
@@ -359,6 +481,14 @@ class Settings(BaseSettings):
     # repository, 0600. Unset means the default XDG location.
     mailbox_credentials_path: Path | None = Field(
         default=None, validation_alias="PHISHGUARD_MAILBOX_CREDENTIALS_PATH"
+    )
+
+    # -- Settings changed from the Settings page ----------------------------
+    # Provider keys saved from the UI. Outside the
+    # repository, 0600, next to the mailbox credential. Unset means the XDG
+    # default. The environment stays the base; saved values override it.
+    runtime_settings_path: Path | None = Field(
+        default=None, validation_alias="PHISHGUARD_SETTINGS_PATH"
     )
 
     @property
@@ -620,6 +750,41 @@ class Settings(BaseSettings):
             f"environment={self.environment!r}, "
             f"database_url={self.database_url_redacted!r})"
         )
+
+
+def configured_ai_providers(settings: Settings) -> tuple[AIProviderConfig, ...]:
+    """Return the ordered provider list, or one provider from the scalars."""
+    if settings.agent_providers:
+        return settings.agent_providers
+    return (
+        AIProviderConfig(
+            id="default",
+            name=default_ai_name(
+                settings.agent_provider, settings.agent_display_name, settings.agent_base_url
+            ),
+            base_url=settings.agent_base_url,
+            api_mode=settings.agent_api_mode,
+            context_tokens=settings.agent_context_tokens,
+            model=settings.agent_model,
+            needs_api_key=settings.agent_needs_api_key,
+            api_key=settings.agent_api_key,
+        ),
+    )
+
+
+def usable_ai_providers(settings: Settings) -> tuple[AIProviderConfig, ...]:
+    """Keep providers that have a model and the key they need."""
+    return tuple(
+        provider
+        for provider in configured_ai_providers(settings)
+        if provider.base_url
+        and provider.model
+        and (provider.api_key is not None or not provider.needs_api_key)
+    )
+
+
+def has_usable_ai_provider(settings: Settings) -> bool:
+    return bool(usable_ai_providers(settings))
 
 
 @lru_cache(maxsize=1)

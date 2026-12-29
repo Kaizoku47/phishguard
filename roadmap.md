@@ -259,7 +259,10 @@ Blocked items require an owner decision or action. Do not work around them with 
 
 ### Unknown or unverified work
 
-- Any live threat-intelligence or NVIDIA NIM provider call. Tests use mocks and fixtures.
+- Any live threat-intelligence or NVIDIA NIM provider call. Tests use mocks and
+  fixtures. (Exception: OTX and VirusTotal were called live on 2026-12-16 while
+  validating the digest-reputation work — see `docs/ARCHITECTURE.md` §26–27.
+  Every other provider path is still mock-only.)
 - Non-latin font rendering; only latin OFL subsets are self-hosted.
 - Production CSP violation profile; CSP remains report-only.
 
@@ -458,6 +461,12 @@ Use only synthetic email evidence. Never use real phishing mail, real credential
 - Confirm no request is made to extracted URLs.
 - Confirm attachment filename, declared type, detected type, size and digest only.
 - Confirm no preview, download, decompression or execution occurs.
+- Confirm a digest found in provider pulses appears as a scored attachment
+  finding, and that a zero-pulse or absent record stays unscored and does not
+  read as benign.
+- With VirusTotal enabled, confirm the request carries the SHA-256 digest and
+  no file byte, that a multi-engine hit appears as one scored finding naming
+  the engine count, and that a digest with no provider record stays unscored.
 
 ### 8. Threat detection
 
@@ -652,3 +661,152 @@ No completion percentage or date is asserted. The tracker is complete when every
              Phase 1 dependencies. No code change and no Git delivery operation.
 ```
 
+
+2026-12-26 — Website phishing scanner, phases 1-7 COMPLETE (uncommitted,
+owner review pending). Plan locked in `docs/SPECS/0002-website-scanner.md`.
+Built: storage and URL core (migration 0007), intelligence collector and
+deterministic pipeline, hardened opt-in page fetch and page signals (migration
+0008), website AI engine and combined score, API + PDF export, frontend route
+`#/website` with the Website tab enabled, docs records (`ARCHITECTURE.md` §35,
+`SECURITY.md` §16). Evidence executed on 2026-12-26: backend ruff check and
+format passed, `alembic check` reported no drift, full backend suite passed
+(1088 tests, including website unit/integration/API/PDF tests), frontend
+`tsc --noEmit` passed, vitest passed (291 tests, including `WebsitePage` and
+updated nav/route tests) and the production build passed. No commit, merge or
+push. Live run on 2026-12-26 against the isolated test database with
+`PHISHGUARD_WEBSITE_FETCH_ENABLED=true` and AI scoring off (the AI provider
+was unreachable in this environment, and a previous attempt with AI on
+correctly failed with `preflight_blocked`): scanned `https://example.com` from
+the Website page. The scan completed, the page fetched (HTTP 200, title
+"Example Domain"), the UI showed the report with the URL defanged and no
+links, and `page_evidence` was stored. Observation for owner review: OTX
+returns 24 pulses plus a whitelist marker for example.com, so the
+deterministic score is 0 (low) but the intel-hit override sets the combined
+band to high. The fetcher switch stays false by default until the owner
+enables it.
+
+2026-12-26 — E2E browser test on the website scanner (dev database migrated to
+head): invalid URL message, scan with AI available (`coverage=both`),
+Phishing label with audit event, history filter, full report dialog with page
+evidence, PDF fetch (200, valid `%PDF-` header) and soft delete passed. The
+test found one defect: the CORS preflight for DELETE returned 400 because
+`allow_methods` lacked DELETE, so history delete showed "Cannot reach the local
+service". Fixed in `backend/app/main.py`; covered by
+`test_approved_origin_can_preflight_delete_for_website_history` in
+`backend/tests/test_main.py`. A second browser run on the isolated test
+database with `PHISHGUARD_WEBSITE_FETCH_ENABLED=true` and AI scoring off
+scanned `https://example.com`: page fetched (HTTP 200, title "Example Domain"),
+page evidence shown in the full report with no links and no raw URL, PDF fetch
+200, and cleanup delete 200. Backend baseline is now 1089 passed.
+
+2026-12-26 — Owner decision: all website scanner features are on by default.
+`PHISHGUARD_WEBSITE_FETCH_ENABLED` and `PHISHGUARD_VT_URL_ENABLED` now
+default to true in `backend/app/core/config.py`; set either to false to turn it
+off. Updated `.env.example`, `AGENTS.md`, `docs/ARCHITECTURE.md` §35/§36,
+`docs/SECURITY.md` §16 and `docs/SPECS/0002-website-scanner.md`, and added
+config tests for the new defaults and explicit false overrides. Since the VT
+URL check is probed by the pre-start guard when enabled, a missing VirusTotal
+key blocks a website scan until the key is configured or the switch is false.
+Backend checks passed on 2026-12-26: ruff check, ruff format, alembic check and
+full pytest **1090 passed**.
+
+2026-12-26 — Owner decision (Option B): a trusted-list marker
+(`benign_domain_whitelisted`) cancels the website intelligence-hit override.
+The combined score is unchanged and a high score is still high. Non-whitelisted
+sites with `url_reputation_hit` or `vt_url_reputation_hit` still get the high
+band override, and the credential-harvesting override is unchanged. Recorded in
+`docs/ARCHITECTURE.md` §37; tests added in `test_website_ai_score.py`.
+Backend checks passed on 2026-12-26: ruff check, ruff format, alembic check and
+full pytest **1092 passed**.
+
+2026-12-26 — Deterministic website engine strengthened (owner request: add all
+recommended rules). Added URL rules for mixed-script and digit/embedded brand
+look-alikes, encoded address tricks, open redirect parameters and suspicious
+downloads; domain rules for missing mail records, free hosting platforms and
+random-looking labels; page rules for hidden form fields, GET password forms,
+many external scripts/frames, cross-domain/IP/shortener redirects, new TLS
+certificates and certificate host-name mismatch; and a corroboration bonus when
+at least three positive findings from two or more independent groups agree
+(skipped for a trusted-list marker). Page fetch now records bounded redirect,
+resource and TLS certificate facts after normal TLS verification. New fields
+are declared in the fetch record, API schema, report snapshot, PDF and frontend
+(`redirect_count`, `hidden_field_count`, `has_password_get_form`,
+`external_script_count`, `iframe_count`, `tls_issuer`, `tls_cert_age_days`,
+`tls_hostname_mismatch`). Recorded in `docs/ARCHITECTURE.md` §38 and
+`docs/SECURITY.md` §16. Checks passed on 2026-12-26: ruff check, ruff format,
+alembic check, backend pytest **1106 passed**, frontend `tsc --noEmit`,
+vitest **292 passed**, production build. Browser E2E on an isolated test
+backend (page fetch on, AI off, provider lookups off): scanned `example.com`
+(score 0 low, page fetched, full report showed TLS issuer and certificate age,
+page load counts, defanged URL, no links, PDF export 200); scanned the crafted
+URL `https://paypa1.com/account/login/invoice.zip?next=https://evil.test/`
+(score 57 high, four signals: lookalike, credential path, open redirect,
+suspicious download; defanged URL, no links). No commit, merge or push.
+
+2026-12-26 — Website AI coverage expanded (owner request). The fixed `wai_*`
+table now has 68 findings in 8 groups, policy 1.1.0: credential harvesting (10),
+social engineering (6), brand and identity impersonation (8), deceptive content
+(12), technical evasion (6), payment and financial fraud (8), advanced phishing
+(12) and a new visual impersonation group (6). Cap (25), weights, strict schema,
+prompt boundary, overrides and the database model are unchanged. Recorded in
+`docs/ARCHITECTURE.md` §39. Checks passed on 2026-12-26: ruff check, ruff format,
+alembic check, backend pytest **1107 passed**, frontend `tsc --noEmit`, vitest
+**292 passed**, production build. E2E on an isolated test backend and frontend
+with a local fake OpenAI-shape provider and the operator settings file isolated:
+scanned `example.com` (deterministic 0 low, AI policy 1.1.0, AI added 25 capped,
+combined 25 medium) and the crafted paypa1 URL (deterministic 57 high, AI added
+25 capped, combined 82 critical, `wai_visual_brand_clone` halved from 9 to 5 by
+the shared `lookalike_domain` signal). API report and PDF (200) carried the new
+findings and `visual_impersonation` category; browser report showed the four new
+findings, defanged URL and no links. Operator settings file unchanged. No commit,
+merge or push.
+
+2026-12-28 — Advanced static analysis, Phase 1 (owner request). Added
+`website_static.py` for bounded text-only HTML/CSS/JavaScript inspection. Page
+evidence now includes hidden auth-form flags, field counts, hidden/off-screen/
+tiny elements, external frames/stylesheets, event handlers, script encoding/eval/
+dynamic-load/redirect/cookie/credential indicators, normalized extracted URLs,
+image reference metadata and structured resource relationships. Ten new guarded
+deterministic page rules added (fixed weights; existing weights unchanged); AI
+prompt and evidence include bounded static facts as untrusted data. New fields
+are declared in the fetch record, API schema, report snapshot, PDF and frontend
+report. No new dependency, browser execution, script execution, extracted URL
+fetch, image download or database migration. Recorded in
+`docs/ARCHITECTURE.md` §42 and `docs/SECURITY.md` §16. Checks passed on
+2026-12-28: ruff check/format, alembic check, backend pytest **1155 passed**,
+frontend `tsc --noEmit`, vitest **293 passed**, production build. In-process
+parser timing: 11.7 KB page median 3.71 ms; 32.1 KB inline-heavy page median
+10.24 ms; no extra network request. No commit, merge or push.
+
+2026-12-28 — Visual intelligence, Phase 2 (owner request). Added
+`website_visual.py`: guarded per-hop image GETs for relevant Phase 1 image
+references (img, CSS background, Open Graph, embedded data URIs, SVG
+references), Pillow format/pixel/decompression-bomb checks, perceptual hashing,
+fixed brand vocabulary with optional local reference-logo comparison and
+supporting colour checks, and local Tesseract OCR with line boxes/confidence.
+Five guarded deterministic rules added under the new `image` category (brand
+impersonation 15, credential request 15, payment request 12, security alert
+10, suspicious instruction 10); existing weights, thresholds and AI policy
+1.2.0 unchanged. Evidence lives in existing JSONB `visual_analysis` (no
+migration) and is exposed in API, report, PDF and frontend as plain text with
+no links or image rendering. No browser, JavaScript execution or webpage
+rendering; AI receives bounded OCR/brand text as untrusted data, never image
+bytes. Pillow 13.0.0 is declared directly (already in lock) and local
+Tesseract 5.3.4 is a system prerequisite. Recorded in
+`docs/ARCHITECTURE.md` §43 and `docs/SECURITY.md` §16. Checks passed on
+2026-12-28: ruff check/format, alembic check, backend pytest **1215 passed**,
+frontend `tsc --noEmit`, vitest **293 passed**, production build. Timing:
+720x260 login image median 128 ms; blank image with rotation retries 356 ms;
+
+2026-12-28 — Visual intelligence Phase 2 gap closure (owner request). Added
+bounded local `layout`, `typography` and `interface_appearance` observations to
+`website_visual.py` from decoded pixels (max 256 px per side) and OCR line
+boxes mapped back to original coordinates. No browser, renderer, script
+execution or image-input model. Values feed existing image rule reasons and the
+untrusted AI visual evidence block; weights, thresholds and AI policy 1.2.0 are
+unchanged. API, PDF and frontend show the new plain-text fields. Checks passed
+on 2026-12-28: ruff check/format, alembic check, backend pytest **1220 passed**,
+frontend `tsc --noEmit`, vitest **293 passed**, production build. Recorded in
+`docs/ARCHITECTURE.md` §44 and `docs/SECURITY.md` §16.
+
+one OCR pass about 136 ms. No commit, merge or push.

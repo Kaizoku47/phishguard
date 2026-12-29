@@ -21,6 +21,9 @@ dependencies = [
     "pydantic-settings>=2.6,<3",
     "sqlalchemy[asyncio]>=2.0.36,<2.2",
     "reportlab>=4,<5",
+    # Already in the pinned lock file through reportlab. Declared directly now
+    # that the website image pipeline imports Pillow for safe decoding.
+    "pillow>=11,<14",
 ]
 
 [project.optional-dependencies]

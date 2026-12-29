@@ -28,6 +28,19 @@ def test_defaults_are_safe() -> None:
     assert settings.debug is False
     assert settings.cors_origins == []
     assert settings.api_host == "127.0.0.1"
+    # Website scanner features are on by default; the switches only turn them off.
+    assert settings.website_fetch_enabled is True
+    assert settings.vt_url_enabled is True
+
+
+def test_website_scanner_switches_can_be_turned_off() -> None:
+    settings = _settings(
+        PHISHGUARD_WEBSITE_FETCH_ENABLED=False,
+        PHISHGUARD_VT_URL_ENABLED=False,
+    )
+
+    assert settings.website_fetch_enabled is False
+    assert settings.vt_url_enabled is False
 
 
 def test_application_has_no_api_token_configuration() -> None:

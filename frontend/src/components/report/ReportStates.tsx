@@ -1,18 +1,43 @@
-import { AlertTriangle, LoaderCircle, SearchX } from 'lucide-react';
+import { SearchX } from 'lucide-react';
 import type { ApiError } from '../../api/client';
 import { safeApiMessage } from '../../utils/api-messages';
+import ErrorMessage from '../ErrorMessage';
 
 export function ReportLoadingState({ uuid, onCancel }: { uuid: string; onCancel: () => void }) {
   return (
-    <section className="report-state enter" aria-live="polite" aria-busy="true">
-      <LoaderCircle className="spin" aria-hidden="true" size={24} />
-      <div>
-        <h3 className="surface-title">Retrieving report</h3>
-        <p className="surface-sub">Evidence {uuid}</p>
+    <section
+      className="report-state report-state--loading report-skeleton enter"
+      aria-live="polite"
+      aria-busy="true"
+      role="status"
+    >
+      <div className="report-skeleton__head">
+        <div>
+          <h3 className="surface-title">Retrieving report</h3>
+          <p className="surface-sub">Evidence {uuid}</p>
+        </div>
+        <button type="button" className="btn btn--ghost" onClick={onCancel}>
+          Cancel
+        </button>
       </div>
-      <button type="button" className="btn btn--ghost" onClick={onCancel}>
-        Cancel
-      </button>
+      <div className="report-skeleton__body" aria-hidden="true">
+        <span className="skeleton skeleton--line" style={{ width: '38%' }} />
+        <div className="report-skeleton__row">
+          <span className="skeleton skeleton--score" />
+          <span className="skeleton skeleton--button" />
+        </div>
+        <span className="skeleton skeleton--line" style={{ width: '68%' }} />
+        <span className="skeleton skeleton--line" style={{ width: '52%' }} />
+        <div className="report-skeleton__counts">
+          <span className="skeleton skeleton--block" />
+          <span className="skeleton skeleton--block" />
+          <span className="skeleton skeleton--block" />
+          <span className="skeleton skeleton--block" />
+        </div>
+        <span className="skeleton skeleton--line" style={{ width: '94%' }} />
+        <span className="skeleton skeleton--line" style={{ width: '82%' }} />
+        <span className="skeleton skeleton--line" style={{ width: '58%' }} />
+      </div>
     </section>
   );
 }
@@ -29,21 +54,21 @@ export function ReportErrorState({
   onClear: () => void;
 }) {
   return (
-    <section className="report-state report-state--error enter" role="alert">
-      <AlertTriangle aria-hidden="true" size={24} color="var(--danger)" />
-      <div>
-        <h3 className="surface-title">Report unavailable</h3>
-        <p className="surface-sub">Evidence {uuid} · HTTP {error.status ?? 'network'}</p>
-        <p>{safeApiMessage(error.status, error.kind)}</p>
-      </div>
-      <div className="actions">
-        <button type="button" className="btn btn--primary" onClick={onRetry}>
-          Retry
-        </button>
-        <button type="button" className="btn btn--ghost" onClick={onClear}>
-          Clear
-        </button>
-      </div>
+    <section className="report-state report-state--error enter">
+      <ErrorMessage
+        title="Report unavailable"
+        message={safeApiMessage(error.status, error.kind, error.detail)}
+      >
+        <p className="surface-sub">Evidence {uuid}</p>
+        <div className="actions">
+          <button type="button" className="btn btn--primary" onClick={onRetry}>
+            Retry
+          </button>
+          <button type="button" className="btn btn--ghost" onClick={onClear}>
+            Clear
+          </button>
+        </div>
+      </ErrorMessage>
     </section>
   );
 }

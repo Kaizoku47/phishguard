@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import InvestigationReportCard from './InvestigationReportCard';
 import { ApiError } from '../../api/client';
@@ -34,19 +34,30 @@ function bundle(overrides: Partial<InvestigationBundle> = {}): InvestigationBund
   };
 }
 
-function renderCard(state: ReportState, uploadBusy = false) {
+function renderCard(
+  state: ReportState,
+  uploadBusy = false,
+  source: 'upload' | 'mailbox' = 'upload',
+) {
   const onViewFullReport = vi.fn();
+  const onVerdictSaved = vi.fn();
   const utils = render(
     <InvestigationReportCard
       reportState={state}
+      source={source}
       uploadBusy={uploadBusy}
       onViewFullReport={onViewFullReport}
+      onVerdictSaved={onVerdictSaved}
     />,
   );
-  return { onViewFullReport, ...utils };
+  return { onViewFullReport, onVerdictSaved, ...utils };
 }
 
-afterEach(() => cleanup());
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 describe('InvestigationReportCard', () => {
   it('empty state does not invent findings', () => {
@@ -54,6 +65,18 @@ describe('InvestigationReportCard', () => {
     expect(screen.getByText('No investigation yet')).toBeTruthy();
     expect(screen.queryByText('Risk score')).toBeNull();
     expect(screen.queryByText('View Full Report')).toBeNull();
+  });
+
+  it('empty state follows the hosting page instead of always saying upload', () => {
+    renderCard({ status: 'idle' }, false, 'mailbox');
+
+    expect(screen.getByText('No investigation yet')).toBeTruthy();
+    expect(screen.getByText('Opened from the mailbox inbox')).toBeTruthy();
+    expect(
+      screen.getByText('Investigate a message from the mailbox inbox to open its report here.'),
+    ).toBeTruthy();
+    expect(screen.queryByText('Automatically populated after upload')).toBeNull();
+    expect(screen.queryByText(/Upload an \.eml file/)).toBeNull();
   });
 
   it('processing state is shown and cannot be completed from upload alone', () => {
@@ -195,6 +218,70 @@ describe('InvestigationReportCard', () => {
     const code = screen.getByTitle(UUID);
     expect(code.textContent).toBe('5f5f3b1a…71c3');
     expect(code.textContent).not.toBe(UUID);
+  });
+
+  it('shows the human label only after a report loads', () => {
+    renderCard({ status: 'idle' });
+    expect(screen.queryByRole('group', { name: 'Your label' })).toBeNull();
+
+    cleanup();
+    renderCard({ status: 'loaded', uuid: UUID, bundle: bundle() });
+    const group = screen.getByRole('group', { name: 'Your label' });
+    expect(within(group).getAllByRole('button')).toHaveLength(2);
+    expect(within(group).getByRole('button', { name: 'Phishing' })).toBeTruthy();
+    expect(within(group).getByRole('button', { name: 'Safe' })).toBeTruthy();
+  });
+
+  it('saves the chosen label on the report card and clears it on a second click', async () => {
+    const bodies: unknown[] = [];
+    let stored: 'malicious' | 'safe' | null = null;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        expect(String(input)).toContain(`/api/v1/emails/${UUID}/verdict`);
+        expect(init?.method).toBe('PUT');
+        const body = JSON.parse(String(init?.body ?? '{}')) as { verdict: 'malicious' | 'safe' | null };
+        bodies.push(body);
+        stored = body.verdict;
+        return new Response(
+          JSON.stringify({ email_id: UUID, analyst_verdict: stored, analyst_verdict_at: null }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }),
+    );
+    const { container, onVerdictSaved } = renderCard({
+      status: 'loaded',
+      uuid: UUID,
+      bundle: bundle(),
+    });
+
+    const group = screen.getByRole('group', { name: 'Your label' });
+    const phishing = within(group).getByRole('button', { name: 'Phishing' });
+    fireEvent.click(phishing);
+
+    await waitFor(() => expect(phishing.getAttribute('aria-pressed')).toBe('true'));
+    expect(phishing.className).toContain('report-label__option--malicious');
+    expect(phishing.className).toContain('is-selected');
+    expect(container.querySelector('.investigation-report-card--phishing')).toBeTruthy();
+    expect(onVerdictSaved).toHaveBeenCalledTimes(1);
+    expect(bodies[0]).toEqual({ verdict: 'malicious' });
+
+    fireEvent.click(phishing);
+    await waitFor(() => expect(phishing.getAttribute('aria-pressed')).toBe('false'));
+    expect(container.querySelector('.investigation-report-card--phishing')).toBeNull();
+    expect(bodies[1]).toEqual({ verdict: null });
+  });
+
+  it('shows the saved safe label with a green card edge', () => {
+    const { container } = renderCard({
+      status: 'loaded',
+      uuid: UUID,
+      bundle: bundle({ report: report({ analyst_verdict: 'safe' }) }),
+    });
+
+    const safe = screen.getByRole('button', { name: 'Safe' });
+    expect(safe.getAttribute('aria-pressed')).toBe('true');
+    expect(container.querySelector('.investigation-report-card--safe')).toBeTruthy();
   });
 
   it('offers no PDF download from the summary card; export lives on the full report', () => {

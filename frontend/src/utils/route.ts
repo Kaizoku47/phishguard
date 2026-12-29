@@ -7,17 +7,19 @@
  * the operator on the page they were using.
  */
 
-export type Route = 'home' | 'upload' | 'mailbox';
+export type Route = 'home' | 'upload' | 'mailbox' | 'website' | 'settings';
 
 /** The landing page is what a first visit shows. */
 export const DEFAULT_ROUTE: Route = 'home';
 
-export const ROUTES: Route[] = ['home', 'upload', 'mailbox'];
+export const ROUTES: Route[] = ['home', 'upload', 'mailbox', 'website', 'settings'];
 
 const PATHS: Record<Route, string> = {
   home: '#/',
   upload: '#/upload',
   mailbox: '#/mailbox',
+  website: '#/website',
+  settings: '#/settings',
 };
 
 /** Map a raw `location.hash` value to a known route. Unknown hashes fall back. */

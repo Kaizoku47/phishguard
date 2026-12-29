@@ -94,6 +94,8 @@ class EmailEvidence(Base):
             name="analyst_verdict_state",
         ),
         Index("ix_email_evidence_source", "source"),
+        # The inbox filters source + folder together.
+        Index("ix_email_evidence_mailbox_folder", "source", "mailbox_folder"),
         Index("ix_email_evidence_sha256", "sha256"),
         Index("ix_email_evidence_received_at", "received_at"),
         Index("ix_email_evidence_status", "status"),
@@ -124,6 +126,10 @@ class EmailEvidence(Base):
     # 'upload' for a browser upload, 'mailbox' when pulled from the configured
     # IMAP mailbox. Never inferred from header content.
     source: Mapped[str] = mapped_column(String(16), nullable=False, server_default=text("'upload'"))
+    # The IMAP folder a mailbox message was collected from. NULL for uploads,
+    # which have no folder. The inbox filters on it, so switching folders shows
+    # that folder's mail rather than everything ever collected.
+    mailbox_folder: Mapped[str | None] = mapped_column(String(255), nullable=True)
     parser_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
     defect_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     limit_exceeded: Mapped[str | None] = mapped_column(String(64), nullable=True)

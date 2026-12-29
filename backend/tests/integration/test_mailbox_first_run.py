@@ -44,7 +44,7 @@ async def _cursor(factory: async_sessionmaker) -> MailboxCursor:
 
 
 @pytest.mark.asyncio
-async def test_first_run_skips_existing_history_by_default(
+async def test_first_run_skips_existing_history_when_history_is_off(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch, clean_tables: None
 ) -> None:
     poller, factory, engine = await make_poller(tmp_path)
@@ -70,7 +70,7 @@ async def test_first_run_skips_existing_history_by_default(
 
 
 @pytest.mark.asyncio
-async def test_import_history_opt_in_walks_from_the_oldest_message(
+async def test_import_history_walks_from_the_oldest_message(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch, clean_tables: None
 ) -> None:
     poller, factory, engine = await make_poller(tmp_path)
@@ -82,6 +82,32 @@ async def test_import_history_opt_in_walks_from_the_oldest_message(
         await poller.poll_once()
 
         assert live.searches == [0]
+        assert live.max_uid_calls == 0
+        async with factory() as session:
+            stored = await session.scalar(select(func.count()).select_from(EmailEvidence))
+        assert stored == 2
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_history_import_is_on_by_default(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, clean_tables: None
+) -> None:
+    """The default backfills: a first connection collects the whole folder.
+
+    Without this, an operator connects and sees an empty inbox while the
+    mailbox holds years of mail.
+    """
+    poller, factory, engine = await make_poller(tmp_path)
+    assert poller._settings.mailbox_import_history is True
+    live = CountingLive(uids=[1, 2])
+    live.messages = {1: MESSAGE, 2: MESSAGE.replace(b"m1@", b"m2@")}
+    install_fake(monkeypatch, live)
+    try:
+        counters = await poller.poll_once()
+
+        assert counters["ingested"] == 2
         assert live.max_uid_calls == 0
         async with factory() as session:
             stored = await session.scalar(select(func.count()).select_from(EmailEvidence))

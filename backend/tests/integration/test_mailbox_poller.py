@@ -41,8 +41,13 @@ def mailbox_settings(tmp_path: Any):
         update={
             "agent_enabled": False,
             "agent_api_key": None,
+            "ai_scoring_enabled": False,
             "otx_api_key": None,
+            "otx_enabled": False,
+            "vt_enabled": False,
             "rdap_enabled": False,
+            "dns_checks_enabled": False,
+            "geo_enabled": False,
             "mailbox_enabled": True,
             "mailbox_host": "imap.example.com",
             "mailbox_user": "analyst@example.com",
